@@ -4,8 +4,6 @@ import { getValidAccessToken, fetchUnreadShippingEmails } from './gmail.ts';
 import { extractShipment, getCarrierTrackingUrl } from './extractor.ts';
 import type { PackageRecord } from './types.ts';
 
-export { getCarrierTrackingUrl };
-
 let isSyncing = false;
 
 export async function syncPipeline(): Promise<{ ingested: number; reconciled: number }> {
@@ -64,54 +62,81 @@ function renderDashboardHtml(packages: PackageRecord[]): string {
   const active = packages.filter((p) => p.status !== 'delivered');
   const delivered = packages.filter((p) => p.status === 'delivered');
 
-  const renderBadge = (status: string) => {
-    const colors: Record<string, { bg: string; text: string; label: string }> = {
-      ordered: { bg: '#451a03', text: '#fde68a', label: 'Ordered' },
-      shipped: { bg: '#1e3a8a', text: '#93c5fd', label: 'Shipped' },
-      out_for_delivery: { bg: '#581c87', text: '#e9d5ff', label: 'Out for Delivery' },
-      delivered: { bg: '#064e3b', text: '#a7f3d0', label: 'Delivered' },
-      exception: { bg: '#7f1d1d', text: '#fca5a5', label: 'Exception' },
-    };
-    const c = colors[status] || { bg: '#334155', text: '#cbd5e1', label: status };
-    return `<span style="display: inline-block; padding: 4px 10px; font-size: 0.75rem; font-weight: 600; border-radius: 9999px; background: ${c.bg}; color: ${c.text}; text-transform: uppercase; letter-spacing: 0.05em;">${c.label}</span>`;
+  const formatStatus = (s: string) => {
+    switch (s) {
+      case 'out_for_delivery':
+        return '<span class="status-out_for_delivery">OUT FOR DELIVERY</span>';
+      case 'shipped':
+        return '<span class="status-shipped">SHIPPED</span>';
+      case 'delivered':
+        return '<span class="status-delivered">DELIVERED</span>';
+      case 'exception':
+        return '<span class="status-exception">EXCEPTION</span>';
+      default:
+        return `<span class="status-ordered">${(s || 'ORDERED').toUpperCase()}</span>`;
+    }
   };
 
-  const renderCard = (pkg: PackageRecord) => {
-    const trackingUrl = getCarrierTrackingUrl(pkg.carrier, pkg.trackingNumber, pkg.orderId);
-    const trackingLink = trackingUrl
-      ? `<a href="${trackingUrl}" target="_blank" rel="noopener noreferrer" style="color: #60a5fa; text-decoration: none; font-family: monospace; font-size: 0.95rem;">${pkg.trackingNumber || 'Track Order ↗'}</a>`
-      : `<span style="color: #64748b; font-size: 0.9rem;">No tracking code yet</span>`;
+  const renderTable = (items: PackageRecord[], emptyMsg: string) => {
+    if (items.length === 0) {
+      return `<p class="empty-msg">${emptyMsg}</p>`;
+    }
 
     return `
-      <div style="background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 20px; margin-bottom: 16px; box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.2);">
-        <div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 12px;">
-          <div>
-            <div style="font-size: 0.85rem; font-weight: 600; color: #94a3b8; text-transform: uppercase; letter-spacing: 0.05em;">${pkg.merchant || 'Merchant'}</div>
-            <div style="font-size: 1.15rem; font-weight: 600; color: #f8fafc; margin-top: 2px;">${pkg.itemSummary || 'Package Shipment'}</div>
-          </div>
-          <div>${renderBadge(pkg.status)}</div>
-        </div>
+      <table>
+        <thead>
+          <tr>
+            <th style="width: 130px;">Status</th>
+            <th>Merchant</th>
+            <th>Items</th>
+            <th>Carrier</th>
+            <th>Tracking #</th>
+            <th>Order ID</th>
+            <th>Last Location</th>
+            <th style="width: 140px;">Updated</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${items
+            .map((pkg) => {
+              const url = getCarrierTrackingUrl(pkg.carrier, pkg.trackingNumber, pkg.orderId);
+              const trackLink = pkg.trackingNumber
+                ? url
+                  ? `<a href="${url}" target="_blank" rel="noopener noreferrer" class="mono">${pkg.trackingNumber}</a>`
+                  : `<span class="mono">${pkg.trackingNumber}</span>`
+                : '<span class="meta-text">—</span>';
 
-        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; padding-top: 12px; border-top: 1px solid #334155; font-size: 0.875rem;">
-          <div>
-            <span style="color: #64748b; display: block; font-size: 0.75rem; text-transform: uppercase;">Carrier</span>
-            <span style="color: #e2e8f0; font-weight: 500;">${pkg.carrier || 'Pending'}</span>
-          </div>
-          <div>
-            <span style="color: #64748b; display: block; font-size: 0.75rem; text-transform: uppercase;">Tracking</span>
-            ${trackingLink}
-          </div>
-          ${pkg.orderId ? `
-          <div>
-            <span style="color: #64748b; display: block; font-size: 0.75rem; text-transform: uppercase;">Order ID</span>
-            <span style="color: #cbd5e1; font-family: monospace;">${pkg.orderId}</span>
-          </div>` : ''}
-          <div>
-            <span style="color: #64748b; display: block; font-size: 0.75rem; text-transform: uppercase;">Last Update</span>
-            <span style="color: #cbd5e1;">${new Date(pkg.updatedAtIso).toLocaleString()}</span>
-          </div>
-        </div>
-      </div>
+              const orderId = pkg.orderId
+                ? url && !pkg.trackingNumber
+                  ? `<a href="${url}" target="_blank" rel="noopener noreferrer" class="mono">${pkg.orderId}</a>`
+                  : `<span class="mono">${pkg.orderId}</span>`
+                : '<span class="meta-text">—</span>';
+
+              const updatedDate = pkg.updatedAtIso
+                ? new Date(pkg.updatedAtIso).toLocaleString('en-US', {
+                    month: 'short',
+                    day: 'numeric',
+                    hour: '2-digit',
+                    minute: '2-digit',
+                  })
+                : '—';
+
+              return `
+                <tr>
+                  <td>${formatStatus(pkg.status)}</td>
+                  <td><strong>${pkg.merchant || 'Unknown'}</strong></td>
+                  <td>${pkg.itemSummary || 'Package Shipment'}</td>
+                  <td>${pkg.carrier || '<span class="meta-text">—</span>'}</td>
+                  <td>${trackLink}</td>
+                  <td>${orderId}</td>
+                  <td>${pkg.latestLocation || '<span class="meta-text">—</span>'}</td>
+                  <td class="meta-text">${updatedDate}</td>
+                </tr>
+              `;
+            })
+            .join('')}
+        </tbody>
+      </table>
     `;
   };
 
@@ -123,42 +148,116 @@ function renderDashboardHtml(packages: PackageRecord[]): string {
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <title>Package Tracker</title>
         <style>
-          * { box-sizing: border-box; margin: 0; padding: 0; }
-          body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background: #0f172a; color: #f8fafc; line-height: 1.5; padding: 24px; }
-          .container { max-width: 900px; margin: 0 auto; }
-          .btn-sync { background: #3b82f6; color: white; border: none; padding: 8px 16px; border-radius: 8px; font-weight: 600; cursor: pointer; transition: background 0.15s; }
-          .btn-sync:hover { background: #2563eb; }
-          .btn-sync:disabled { opacity: 0.6; cursor: not-allowed; }
+          body {
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+            margin: 20px;
+            line-height: 1.4;
+            color: #111;
+            background: #fff;
+          }
+          @media (prefers-color-scheme: dark) {
+            body { background: #121212; color: #e0e0e0; }
+            table, th, td { border-color: #3b3b3b !important; }
+            th { background: #1f1f1f !important; color: #fff !important; }
+            tr:nth-child(even) { background: #181818 !important; }
+            a { color: #66b2ff !important; }
+            .meta-text { color: #888 !important; }
+            button { background: #262626; color: #eee; border-color: #555; }
+            hr { border-color: #333; }
+            .summary-box { background: #1a1a1a; border-color: #333 !important; }
+          }
+          header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 8px;
+          }
+          h1 { margin: 0; font-size: 1.4rem; font-weight: bold; }
+          h2 { margin: 20px 0 8px 0; font-size: 1.05rem; font-weight: bold; }
+          hr { border: 0; border-top: 1px solid #ccc; margin: 12px 0 16px 0; }
+          .summary-box {
+            font-size: 0.85rem;
+            color: #555;
+            margin-bottom: 16px;
+          }
+          table {
+            width: 100%;
+            border-collapse: collapse;
+            border: 1px solid #bbb;
+            font-size: 0.875rem;
+            margin-bottom: 24px;
+          }
+          th, td {
+            border: 1px solid #ccc;
+            padding: 6px 9px;
+            text-align: left;
+            vertical-align: middle;
+          }
+          th {
+            background: #f2f2f2;
+            font-weight: 600;
+          }
+          tr:nth-child(even) {
+            background: #fcfcfc;
+          }
+          .mono {
+            font-family: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", Menlo, monospace;
+            font-size: 0.85rem;
+          }
+          a {
+            color: #0055aa;
+            text-decoration: underline;
+          }
+          a:hover {
+            color: #003366;
+          }
+          .status-ordered { color: #b45309; font-weight: bold; }
+          .status-shipped { color: #1d4ed8; font-weight: bold; }
+          .status-out_for_delivery { color: #7e22ce; font-weight: bold; }
+          .status-delivered { color: #15803d; font-weight: bold; }
+          .status-exception { color: #b91c1c; font-weight: bold; }
+          .meta-text { color: #666; font-size: 0.8rem; }
+          .empty-msg { font-style: italic; color: #666; margin: 8px 0 20px 0; }
+          button {
+            font-family: inherit;
+            font-size: 0.85rem;
+            padding: 4px 12px;
+            cursor: pointer;
+            border: 1px solid #777;
+            background: #eee;
+            border-radius: 2px;
+          }
+          button:hover { background: #e0e0e0; }
+          button:active { background: #ccc; }
+          button:disabled { opacity: 0.5; cursor: default; }
         </style>
       </head>
       <body>
-        <div class="container">
-          <header style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 28px; padding-bottom: 20px; border-bottom: 1px solid #1e293b;">
-            <div>
-              <h1 style="font-size: 1.75rem; font-weight: 700; color: #f8fafc;">📦 Package Tracker</h1>
-              <p style="color: #64748b; font-size: 0.9rem; margin-top: 4px;">Zero-dependency native background daemon &amp; dashboard</p>
-            </div>
-            <div>
-              <button class="btn-sync" onclick="triggerSync(this)">↻ Sync Now</button>
-            </div>
-          </header>
+        <header>
+          <div>
+            <h1>Package Tracker</h1>
+          </div>
+          <div>
+            <button id="sync-btn" onclick="triggerSync(this)">↻ Sync Now</button>
+          </div>
+        </header>
 
-          <section style="margin-bottom: 36px;">
-            <h2 style="font-size: 1.15rem; font-weight: 600; color: #38bdf8; margin-bottom: 16px; display: flex; align-items: center; gap: 8px;">
-              <span>🚚 Active In-Transit</span>
-              <span style="background: #0369a1; color: white; font-size: 0.75rem; padding: 2px 8px; border-radius: 999px;">${active.length}</span>
-            </h2>
-            ${active.length > 0 ? active.map(renderCard).join('') : '<p style="color: #64748b; background: #1e293b; padding: 24px; border-radius: 12px; text-align: center;">No shipments currently in transit.</p>'}
-          </section>
-
-          <section>
-            <h2 style="font-size: 1.15rem; font-weight: 600; color: #4ade80; margin-bottom: 16px; display: flex; align-items: center; gap: 8px;">
-              <span>✅ Delivered</span>
-              <span style="background: #15803d; color: white; font-size: 0.75rem; padding: 2px 8px; border-radius: 999px;">${delivered.length}</span>
-            </h2>
-            ${delivered.length > 0 ? delivered.map(renderCard).join('') : '<p style="color: #64748b; background: #1e293b; padding: 24px; border-radius: 12px; text-align: center;">No delivered shipments yet.</p>'}
-          </section>
+        <div class="summary-box">
+          Tracking <strong>${packages.length}</strong> packages (${active.length} active, ${delivered.length} delivered).
+          Auto-sync runs every 30 minutes.
         </div>
+
+        <hr>
+
+        <section>
+          <h2>Active Shipments (${active.length})</h2>
+          ${renderTable(active, 'No active shipments currently in transit.')}
+        </section>
+
+        <section>
+          <h2>Delivered (${delivered.length})</h2>
+          ${renderTable(delivered, 'No delivered shipments recorded yet.')}
+        </section>
 
         <script>
           async function triggerSync(btn) {
@@ -172,7 +271,7 @@ function renderDashboardHtml(packages: PackageRecord[]): string {
                 alert('Sync failed: ' + (await res.text()));
               }
             } catch (err) {
-              alert('Sync network error: ' + err.message);
+              alert('Sync error: ' + err.message);
             } finally {
               btn.disabled = false;
               btn.textContent = '↻ Sync Now';

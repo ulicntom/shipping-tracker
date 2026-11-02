@@ -45,6 +45,8 @@ const BATCH_RESPONSE_SCHEMA = {
               type: 'STRING',
               enum: ['ordered', 'shipped', 'out_for_delivery', 'delivered', 'exception'],
             },
+            latestLocation: { type: 'STRING' },
+            lastEventText: { type: 'STRING' },
           },
           required: ['orderId', 'trackingNumber', 'carrier', 'merchant', 'itemSummary', 'status'],
         },
@@ -141,6 +143,7 @@ export async function extractBatchWithGemini(
         itemSummary: s.itemSummary?.trim() ? s.itemSummary.trim() : null,
         status: (s.status as PackageStatus) || 'ordered',
         latestLocation: s.latestLocation?.trim() ? s.latestLocation.trim() : null,
+        lastEventText: s.lastEventText?.trim() ? s.lastEventText.trim() : null,
       }));
 
       results.set(item.gmailMessageId, {
@@ -219,6 +222,10 @@ ${email.cleanBody}`;
               type: 'STRING',
               description: 'City/facility or transit location mentioned, or empty string.',
             },
+            lastEventText: {
+              type: 'STRING',
+              description: 'Specific status action from the email, such as "Dispatched from sorting center", "Handed over to courier", or "Ready for pickup at AlzaBox", or empty string.',
+            },
           },
           required: ['isShipping', 'status'],
         },
@@ -253,6 +260,7 @@ ${email.cleanBody}`;
     itemSummary?: string;
     status: PackageStatus;
     latestLocation?: string;
+    lastEventText?: string;
   };
 
   return {
@@ -264,6 +272,7 @@ ${email.cleanBody}`;
     itemSummary: parsed.itemSummary ? parsed.itemSummary.trim() : null,
     status: parsed.status || 'ordered',
     latestLocation: parsed.latestLocation ? parsed.latestLocation.trim() : null,
+    lastEventText: parsed.lastEventText ? parsed.lastEventText.trim() : null,
   };
 }
 
@@ -501,6 +510,23 @@ export function extractWithRegex(email: ParsedEmail): ExtractedShipment {
       /ship|delivery|tracking|package|order|balík|balicek|zasilka|zásilka|doručení|doprava/i.test(fullText))
   );
 
+  let lastEventText: string | null = null;
+  if (textLower.includes('alzabox')) {
+    if (status === 'delivered') lastEventText = 'Doručeno do AlzaBoxu';
+    else if (status === 'out_for_delivery') lastEventText = 'Připraveno k vyzvednutí v AlzaBoxu';
+    else lastEventText = 'Odesláno do AlzaBoxu';
+  } else if (textLower.includes('vyzvednuto') || textLower.includes('byl vyzvednut')) {
+    lastEventText = 'Zásilka vyzvednuta';
+  } else if (textLower.includes('delivered') || textLower.includes('doručeno')) {
+    lastEventText = 'Delivered';
+  } else if (textLower.includes('out for delivery') || textLower.includes('doručujeme')) {
+    lastEventText = 'Out for delivery';
+  } else if (textLower.includes('k vyzvednutí') || textLower.includes('ready for pickup')) {
+    lastEventText = 'Ready for pickup';
+  } else if (textLower.includes('shipped') || textLower.includes('odesláno') || textLower.includes('dispatched')) {
+    lastEventText = 'Shipped / Dispatched';
+  }
+
   return {
     isShipping,
     orderId,
@@ -510,6 +536,7 @@ export function extractWithRegex(email: ParsedEmail): ExtractedShipment {
     itemSummary,
     status,
     latestLocation: null,
+    lastEventText,
   };
 }
 
@@ -598,6 +625,7 @@ export function extractShipmentsWithRegex(email: ParsedEmail): ExtractedShipment
         itemSummary: itemTitle || base.itemSummary,
         status: base.status,
         latestLocation: base.latestLocation,
+        lastEventText: base.lastEventText,
       });
     }
 

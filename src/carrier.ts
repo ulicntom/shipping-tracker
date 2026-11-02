@@ -1,4 +1,5 @@
-import type { CarrierWebhookUpdate, PackageStatus } from './types.ts';
+import { setTimeout as sleep } from 'node:timers/promises';
+import type { CarrierWebhookUpdate, PackageStatus, TrackingCheckpoint } from './types.ts';
 import { getActiveTrackedPackages, updatePackageFromCarrier } from './db.ts';
 
 export interface TrackingResult {
@@ -8,6 +9,70 @@ export interface TrackingResult {
   latestLocation?: string;
   carrier?: string;
   updatedAtIso?: string;
+}
+
+export function map17TrackStatus(tag: unknown): PackageStatus {
+  if (typeof tag === 'number') {
+    switch (tag) {
+      case 40:
+        return 'delivered';
+      case 30:
+      case 35:
+        return 'out_for_delivery';
+      case 50:
+        return 'exception';
+      default:
+        return 'shipped';
+    }
+  }
+  const s = String(tag ?? '').toLowerCase();
+  if (s.includes('deliver') && !s.includes('undeliver') && !s.includes('out')) return 'delivered';
+  if (s.includes('out') || s.includes('pickup') || s.includes('ready')) return 'out_for_delivery';
+  if (s.includes('alert') || s.includes('exception') || s.includes('expired') || s.includes('undeliver')) return 'exception';
+  return 'shipped';
+}
+
+export function extract17TrackUpdate(entry: any): CarrierWebhookUpdate | null {
+  const trackInfo = entry?.track_info;
+  if (!trackInfo) return null;
+
+  const latestStatusTag = trackInfo?.latest_status?.status;
+  const latestEvent = trackInfo?.latest_event;
+  const providerObj = trackInfo?.tracking?.providers?.[0];
+  const providerName = providerObj?.provider?.name;
+  const rawEvents: any[] = Array.isArray(providerObj?.events) ? providerObj.events : [];
+
+  const checkpoints: TrackingCheckpoint[] = rawEvents
+    .slice(0, 6)
+    .map((ev: any) => ({
+      timeIso: String(ev?.time_iso ?? ev?.time_utc ?? ''),
+      description: String(ev?.description ?? '').trim(),
+      location: ev?.location ? String(ev.location).trim() : undefined,
+    }))
+    .filter((c) => c.description.length > 0);
+
+  const fallbackEvent = checkpoints[0];
+  const lastEventText = latestEvent?.description
+    ? String(latestEvent.description).trim()
+    : fallbackEvent?.description;
+  const latestLocation = latestEvent?.location
+    ? String(latestEvent.location).trim()
+    : fallbackEvent?.location;
+  const lastEventTimeIso = latestEvent?.time_iso
+    ? String(latestEvent.time_iso)
+    : fallbackEvent?.timeIso;
+
+  return {
+    trackingNumber: String(entry.number),
+    carrier: providerName ? String(providerName) : undefined,
+    status: map17TrackStatus(latestStatusTag ?? entry?.track?.e),
+    latestLocation: latestLocation || undefined,
+    lastEventText: lastEventText || undefined,
+    lastEventTimeIso: lastEventTimeIso || undefined,
+    eventsJson: checkpoints.length > 0 ? JSON.stringify(checkpoints) : undefined,
+    estimatedDeliveryIso: trackInfo?.time_metrics?.estimated_delivery_date?.from ?? undefined,
+    updatedAtIso: lastEventTimeIso || new Date().toISOString(),
+  };
 }
 
 /**
@@ -97,15 +162,15 @@ export async function fetchCeskaPostaTracking(trackingNumber: string): Promise<T
 export async function fetch17TrackStatus(
   trackingNumbers: string[],
   apiKey: string
-): Promise<TrackingResult[]> {
+): Promise<CarrierWebhookUpdate[]> {
   if (!apiKey || trackingNumbers.length === 0) return [];
 
-  const results: TrackingResult[] = [];
+  const results: CarrierWebhookUpdate[] = [];
   const cleanNumbers = trackingNumbers.map((n) => n.trim()).filter(Boolean);
 
   try {
     // 1. Register packages with 17TRACK (idempotent; ignores already registered)
-    await fetch('https://api.17track.net/track/v2.2/register', {
+    const regRes = await fetch('https://api.17track.net/track/v2.2/register', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -114,6 +179,11 @@ export async function fetch17TrackStatus(
       body: JSON.stringify(cleanNumbers.map((num) => ({ number: num }))),
       signal: AbortSignal.timeout(10_000),
     });
+
+    if (regRes.ok) {
+      // 5,000ms delay to allow 17TRACK to complete its carrier crawl
+      await sleep(5000);
+    }
 
     // 2. Fetch live status
     const trackRes = await fetch('https://api.17track.net/track/v2.2/gettrackinfo', {
@@ -131,53 +201,28 @@ export async function fetch17TrackStatus(
     const data = (await trackRes.json()) as {
       code: number;
       data?: {
-        accepted?: Array<{
-          number: string;
-          track?: {
-            e?: number; // Delivery status enum
-            w1?: string; // Carrier code/name
-            z0?: {
-              a?: string; // Latest event time
-              c?: string; // Latest location
-              z?: string; // Latest status description
-            };
-          };
-        }>;
+        accepted?: any[];
       };
     };
 
     const accepted = data.data?.accepted || [];
     for (const item of accepted) {
-      const track = item.track;
-      if (!track) continue;
-
-      let status: PackageStatus = 'shipped';
-      // 17TRACK status codes: 0 = NotFound, 10 = InTransit, 20 = Expired, 30 = ReadyForPickUp, 35 = OutForDelivery, 40 = Delivered, 50 = Exception
-      switch (track.e) {
-        case 40:
-          status = 'delivered';
-          break;
-        case 30:
-        case 35:
-          status = 'out_for_delivery';
-          break;
-        case 50:
-          status = 'exception';
-          break;
-        case 10:
-        default:
-          status = 'shipped';
-          break;
+      const parsedUpdate = extract17TrackUpdate(item);
+      if (parsedUpdate) {
+        results.push(parsedUpdate);
+      } else if (item.track) {
+        // Fallback for legacy 17TRACK format
+        const track = item.track;
+        results.push({
+          trackingNumber: item.number,
+          status: map17TrackStatus(track.e),
+          lastEventText: track.z0?.z,
+          latestLocation: track.z0?.c,
+          carrier: track.w1,
+          lastEventTimeIso: track.z0?.a ? new Date(track.z0.a).toISOString() : undefined,
+          updatedAtIso: track.z0?.a ? new Date(track.z0.a).toISOString() : new Date().toISOString(),
+        });
       }
-
-      results.push({
-        trackingNumber: item.number,
-        status,
-        lastEventText: track.z0?.z,
-        latestLocation: track.z0?.c,
-        carrier: track.w1,
-        updatedAtIso: track.z0?.a ? new Date(track.z0.a).toISOString() : new Date().toISOString(),
-      });
     }
   } catch (err) {
     console.warn('[CARRIER] Failed to query 17TRACK API:', err instanceof Error ? err.message : String(err));
@@ -237,14 +282,7 @@ export async function syncCarrierStatuses(): Promise<{ checked: number; updated:
   if (seventeenTrackKey && numbersFor17Track.length > 0) {
     const results = await fetch17TrackStatus(numbersFor17Track, seventeenTrackKey);
     for (const r of results) {
-      const didUpdate = updatePackageFromCarrier({
-        trackingNumber: r.trackingNumber,
-        carrier: r.carrier,
-        status: r.status,
-        latestLocation: r.latestLocation,
-        lastEventText: r.lastEventText,
-        updatedAtIso: r.updatedAtIso,
-      });
+      const didUpdate = updatePackageFromCarrier(r);
       if (didUpdate) updatedCount++;
     }
   }

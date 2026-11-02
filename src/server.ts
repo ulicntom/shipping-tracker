@@ -10,7 +10,7 @@ import {
 import { getValidAccessToken, fetchUnreadShippingEmails } from './gmail.ts';
 import { extractShipment, extractShipments, getCarrierTrackingUrl } from './extractor.ts';
 import { syncCarrierStatuses } from './carrier.ts';
-import type { PackageRecord, PackageStatus } from './types.ts';
+import type { PackageRecord, PackageStatus, TrackingCheckpoint } from './types.ts';
 
 let isSyncing = false;
 
@@ -157,6 +157,79 @@ function renderTrackingCell(pkg: PackageRecord): string {
   `;
 }
 
+function formatShortTime(iso?: string | null): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleString('en-GB', {
+    day: '2-digit',
+    month: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+export function renderEventCell(pkg: PackageRecord): string {
+  const eventText = (pkg.lastEventText ?? pkg.last_event_text ?? '').trim();
+  const location = (pkg.latestLocation ?? '').trim();
+  const timeLabel = formatShortTime(
+    pkg.lastEventTimeIso ?? pkg.last_event_time_iso ?? pkg.updatedAtIso
+  );
+
+  let checkpoints: TrackingCheckpoint[] = [];
+  const eventsRaw = pkg.eventsJson ?? pkg.events_json;
+  if (eventsRaw) {
+    try {
+      const parsed = typeof eventsRaw === 'string' ? JSON.parse(eventsRaw) : eventsRaw;
+      if (Array.isArray(parsed)) checkpoints = parsed;
+    } catch {
+      checkpoints = [];
+    }
+  }
+
+  if (!eventText && !location && checkpoints.length === 0) {
+    return `<span class="muted">-</span>`;
+  }
+
+  const headline = eventText || location;
+  const metaParts: string[] = [];
+  if (eventText && location && location.toLowerCase() !== eventText.toLowerCase()) {
+    metaParts.push(escapeHtml(location));
+  }
+  if (timeLabel) {
+    metaParts.push(escapeHtml(timeLabel));
+  }
+  const metaHtml =
+    metaParts.length > 0 ? `<div class="event-meta">${metaParts.join(' &middot; ')}</div>` : '';
+
+  if (checkpoints.length > 1) {
+    const listItems = checkpoints
+      .map((cp) => {
+        const cpTime = formatShortTime(cp.timeIso);
+        const cpLoc = cp.location ? ` [${escapeHtml(cp.location)}]` : '';
+        return `<li><span class="cp-time">${escapeHtml(cpTime)}</span>${cpLoc} ${escapeHtml(cp.description)}</li>`;
+      })
+      .join('');
+
+    return `
+      <details class="event-details">
+        <summary>
+          <span class="event-headline">${escapeHtml(headline)}</span>
+          ${metaHtml}
+        </summary>
+        <ul class="event-timeline">${listItems}</ul>
+      </details>
+    `;
+  }
+
+  return `
+    <div class="event-cell">
+      <div class="event-headline">${escapeHtml(headline)}</div>
+      ${metaHtml}
+    </div>
+  `;
+}
+
 function renderDashboardHtml(packages: PackageRecord[]): string {
   const active = packages.filter((p) => p.status !== 'delivered');
   const delivered = packages.filter((p) => p.status === 'delivered');
@@ -198,13 +271,6 @@ function renderDashboardHtml(packages: PackageRecord[]): string {
         <tbody>
           ${items
             .map((pkg) => {
-              let locationCell = '<span class="meta-text">—</span>';
-              if (pkg.latestLocation && pkg.lastEventText) {
-                locationCell = `<div>${escapeHtml(pkg.latestLocation)}</div><div class="meta-text" style="font-size: 0.8em; margin-top: 2px;">${escapeHtml(pkg.lastEventText)}</div>`;
-              } else if (pkg.latestLocation || pkg.lastEventText) {
-                locationCell = `<div>${escapeHtml(pkg.latestLocation || pkg.lastEventText)}</div>`;
-              }
-
               const updatedDate = pkg.updatedAtIso
                 ? new Date(pkg.updatedAtIso).toLocaleString('en-US', {
                     month: 'short',
@@ -226,7 +292,7 @@ function renderDashboardHtml(packages: PackageRecord[]): string {
                   <td>${escapeHtml(pkg.itemSummary || 'Package Shipment')}</td>
                   <td>${pkg.carrier ? escapeHtml(pkg.carrier) : '<span class="meta-text">—</span>'}</td>
                   <td>${renderTrackingCell(pkg)}</td>
-                  <td>${locationCell}</td>
+                  <td>${renderEventCell(pkg)}</td>
                   <td class="meta-text">${updatedDate}</td>
                   <td>${actionBtn}</td>
                 </tr>
@@ -266,6 +332,9 @@ function renderDashboardHtml(packages: PackageRecord[]): string {
             .alt-list, .order-sub { color: #aaa !important; }
             .muted { color: #777 !important; }
             .ref-only { color: #66b2ff !important; }
+            .event-meta { color: #aaa !important; }
+            .event-timeline { color: #bbb !important; }
+            .cp-time { color: #777 !important; }
           }
           code {
             font-family: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", Menlo, monospace;
@@ -277,6 +346,17 @@ function renderDashboardHtml(packages: PackageRecord[]): string {
           .order-sub { font-size: 0.8em; color: #555; margin-top: 2px; }
           .muted { color: #888; font-style: italic; font-size: 0.85rem; }
           .ref-only { font-weight: 600; color: #0055aa; }
+          .event-cell { line-height: 1.35; }
+          .event-headline { font-weight: 500; font-size: 0.85rem; }
+          .event-meta { font-size: 0.78rem; color: #555; margin-top: 2px; }
+          .event-details { cursor: pointer; }
+          .event-details summary { list-style: none; outline: none; }
+          .event-details summary::-webkit-details-marker { display: none; }
+          .event-details summary .event-headline::before { content: '▸ '; color: #888; font-size: 0.8em; }
+          .event-details[open] summary .event-headline::before { content: '▾ '; }
+          .event-timeline { margin: 6px 0 0 0; padding-left: 14px; font-size: 0.78rem; color: #555; list-style-type: circle; }
+          .event-timeline li { margin-bottom: 3px; }
+          .cp-time { color: #888; margin-right: 4px; font-variant-numeric: tabular-nums; }
           header {
             display: flex;
             justify-content: space-between;

@@ -56,7 +56,9 @@ export function initDb(dbPath: string = process.env.TRACKER_DB_PATH || 'tracker.
       updated_at_iso TEXT NOT NULL DEFAULT '',
       estimated_delivery_iso TEXT,
       tracker_registered INTEGER NOT NULL DEFAULT 0,
-      last_event_text TEXT
+      last_event_text TEXT,
+      last_event_time_iso TEXT,
+      events_json TEXT
     );
   `);
 
@@ -81,6 +83,8 @@ export function initDb(dbPath: string = process.env.TRACKER_DB_PATH || 'tracker.
     if (!pkgColNames.has('estimated_delivery_iso')) currentDb.exec("ALTER TABLE packages ADD COLUMN estimated_delivery_iso TEXT;");
     if (!pkgColNames.has('tracker_registered')) currentDb.exec("ALTER TABLE packages ADD COLUMN tracker_registered INTEGER NOT NULL DEFAULT 0;");
     if (!pkgColNames.has('last_event_text')) currentDb.exec("ALTER TABLE packages ADD COLUMN last_event_text TEXT;");
+    if (!pkgColNames.has('last_event_time_iso')) currentDb.exec("ALTER TABLE packages ADD COLUMN last_event_time_iso TEXT;");
+    if (!pkgColNames.has('events_json')) currentDb.exec("ALTER TABLE packages ADD COLUMN events_json TEXT;");
   }
 
   // Create indices after columns are guaranteed to exist
@@ -199,6 +203,8 @@ interface RawPackageRow {
   estimated_delivery_iso?: string | null;
   tracker_registered?: number;
   last_event_text?: string | null;
+  last_event_time_iso?: string | null;
+  events_json?: string | null;
 }
 
 export function parseAltTracking(val?: string | null): string[] {
@@ -260,6 +266,11 @@ function mapRowToPackage(row: RawPackageRow): PackageRecord {
     estimatedDeliveryIso: row.estimated_delivery_iso ?? null,
     trackerRegistered: row.tracker_registered ?? 0,
     lastEventText: row.last_event_text ?? null,
+    lastEventTimeIso: row.last_event_time_iso ?? null,
+    eventsJson: row.events_json ?? null,
+    last_event_text: row.last_event_text ?? null,
+    last_event_time_iso: row.last_event_time_iso ?? null,
+    events_json: row.events_json ?? null,
   };
 }
 
@@ -367,6 +378,7 @@ export function reconcilePackage(input: ReconcileInput): PackageRecord {
           : shipment.status;
 
     const location = shipment.latestLocation?.trim() || target.latest_location || duplicate.latest_location;
+    const lastEvent = shipment.lastEventText?.trim() || target.last_event_text || duplicate.last_event_text;
     const orderedAtIso = target.ordered_at_iso || duplicate.ordered_at_iso || (shipment.status === 'ordered' ? receivedAtIso : null);
 
     // Delete duplicate record
@@ -385,6 +397,7 @@ export function reconcilePackage(input: ReconcileInput): PackageRecord {
         status = ?,
         status_rank = ?,
         latest_location = ?,
+        last_event_text = ?,
         ordered_at_iso = ?,
         updated_at_iso = ?
       WHERE id = ?
@@ -399,6 +412,7 @@ export function reconcilePackage(input: ReconcileInput): PackageRecord {
       finalStatus,
       maxRank,
       location || null,
+      lastEvent || null,
       orderedAtIso || null,
       receivedAtIso,
       target.id
@@ -466,6 +480,7 @@ export function reconcilePackage(input: ReconcileInput): PackageRecord {
         status = ?,
         status_rank = ?,
         latest_location = ?,
+        last_event_text = COALESCE(NULLIF(?, ''), last_event_text),
         ordered_at_iso = ?,
         updated_at_iso = ?
       WHERE id = ?
@@ -480,6 +495,7 @@ export function reconcilePackage(input: ReconcileInput): PackageRecord {
       newStatus,
       newStatusRank,
       updatedLocation || null,
+      shipment.lastEventText ?? '',
       orderedAtIso || null,
       receivedAtIso,
       existing.id
@@ -505,9 +521,10 @@ export function reconcilePackage(input: ReconcileInput): PackageRecord {
       status,
       status_rank,
       latest_location,
+      last_event_text,
       ordered_at_iso,
       updated_at_iso
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     threadId,
     messageId,
@@ -520,6 +537,7 @@ export function reconcilePackage(input: ReconcileInput): PackageRecord {
     shipment.status,
     incomingRank,
     shipment.latestLocation || null,
+    shipment.lastEventText || null,
     orderedAtIso,
     receivedAtIso
   );
@@ -676,8 +694,12 @@ export function markPackageRegistered(trackingNumber: string): void {
 export function updatePackageFromCarrier(update: CarrierWebhookUpdate): boolean {
   const db = getDb();
   const existing = db.prepare(`
-    SELECT id, status, status_rank FROM packages WHERE tracking_number = ?
-  `).get(update.trackingNumber) as { id: number; status: PackageStatus; status_rank: number } | undefined;
+    SELECT id, status, status_rank FROM packages
+    WHERE tracking_number = ? OR (alt_tracking_numbers IS NOT NULL AND alt_tracking_numbers LIKE ?)
+    LIMIT 1
+  `).get(update.trackingNumber, `%${update.trackingNumber}%`) as
+    | { id: number; status: PackageStatus; status_rank: number }
+    | undefined;
 
   if (!existing) return false;
 
@@ -693,6 +715,8 @@ export function updatePackageFromCarrier(update: CarrierWebhookUpdate): boolean 
       status_rank = ?,
       latest_location = COALESCE(NULLIF(?, ''), latest_location),
       last_event_text = COALESCE(NULLIF(?, ''), last_event_text),
+      last_event_time_iso = COALESCE(NULLIF(?, ''), last_event_time_iso),
+      events_json = COALESCE(NULLIF(?, ''), events_json),
       estimated_delivery_iso = COALESCE(NULLIF(?, ''), estimated_delivery_iso),
       updated_at_iso = MAX(updated_at_iso, ?)
     WHERE id = ?
@@ -702,6 +726,8 @@ export function updatePackageFromCarrier(update: CarrierWebhookUpdate): boolean 
     nextRank,
     update.latestLocation ?? '',
     update.lastEventText ?? '',
+    update.lastEventTimeIso ?? '',
+    update.eventsJson ?? '',
     update.estimatedDeliveryIso ?? '',
     nowIso,
     existing.id

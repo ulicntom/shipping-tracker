@@ -52,6 +52,12 @@ export interface OAuthTokens {
   expiresAtMs: number;
 }
 
+export interface TrackingCheckpoint {
+  timeIso: string;
+  description: string;
+  location?: string;
+}
+
 export interface PackageRecord {
   id?: number;
   threadId: string;
@@ -70,6 +76,11 @@ export interface PackageRecord {
   estimatedDeliveryIso?: string | null;
   trackerRegistered?: number;
   lastEventText?: string | null;
+  lastEventTimeIso?: string | null;
+  eventsJson?: string | null;
+  last_event_text?: string | null;
+  last_event_time_iso?: string | null;
+  events_json?: string | null;
 }
 
 export interface CarrierWebhookUpdate {
@@ -78,6 +89,8 @@ export interface CarrierWebhookUpdate {
   status: PackageStatus;
   latestLocation?: string;
   lastEventText?: string;
+  lastEventTimeIso?: string;
+  eventsJson?: string;
   estimatedDeliveryIso?: string;
   updatedAtIso?: string;
 }
@@ -92,6 +105,7 @@ export interface ExtractedShipment {
   itemSummary?: string | null;
   status: PackageStatus;
   latestLocation?: string | null;
+  lastEventText?: string | null;
 }
 
 export interface BatchExtractionResult {

@@ -1,0 +1,234 @@
+import { test, beforeEach, afterEach } from 'node:test';
+import assert from 'node:assert';
+import { initDb, closeDb, reconcilePackage, getAllPackages, updatePackageFromCarrier } from '../src/db.ts';
+import { extract17TrackUpdate, map17TrackStatus } from '../src/carrier.ts';
+import { renderEventCell } from '../src/server.ts';
+import type { PackageRecord, TrackingCheckpoint } from '../src/types.ts';
+
+beforeEach(() => {
+  initDb(':memory:');
+});
+
+afterEach(() => {
+  closeDb();
+});
+
+test('map17TrackStatus correctly maps numeric enums and status strings', () => {
+  assert.strictEqual(map17TrackStatus(40), 'delivered');
+  assert.strictEqual(map17TrackStatus(30), 'out_for_delivery');
+  assert.strictEqual(map17TrackStatus(35), 'out_for_delivery');
+  assert.strictEqual(map17TrackStatus(50), 'exception');
+  assert.strictEqual(map17TrackStatus(10), 'shipped');
+
+  assert.strictEqual(map17TrackStatus('Delivered'), 'delivered');
+  assert.strictEqual(map17TrackStatus('Out for delivery'), 'out_for_delivery');
+  assert.strictEqual(map17TrackStatus('Ready for pickup'), 'out_for_delivery');
+  assert.strictEqual(map17TrackStatus('Alert / Undelivered'), 'exception');
+  assert.strictEqual(map17TrackStatus('In transit'), 'shipped');
+});
+
+test('extract17TrackUpdate parses checkpoints, location, and metadata', () => {
+  const mock17TrackEntry = {
+    number: '1Z999AA10123456784',
+    track_info: {
+      latest_status: { status: 'Delivered' },
+      latest_event: {
+        description: 'Delivered to front door',
+        location: 'Prague, Czechia',
+        time_iso: '2026-10-24T15:30:00Z',
+      },
+      time_metrics: {
+        estimated_delivery_date: { from: '2026-10-24T18:00:00Z' },
+      },
+      tracking: {
+        providers: [
+          {
+            provider: { name: 'UPS' },
+            events: [
+              {
+                time_iso: '2026-10-24T15:30:00Z',
+                description: 'Delivered to front door',
+                location: 'Prague, Czechia',
+              },
+              {
+                time_iso: '2026-10-24T08:15:00Z',
+                description: 'Out for delivery',
+                location: 'Prague Hub',
+              },
+              {
+                time_iso: '2026-10-23T20:00:00Z',
+                description: 'Arrived at sorting facility',
+                location: 'Nuremberg, Germany',
+              },
+            ],
+          },
+        ],
+      },
+    },
+  };
+
+  const update = extract17TrackUpdate(mock17TrackEntry);
+  assert.ok(update);
+  assert.strictEqual(update.trackingNumber, '1Z999AA10123456784');
+  assert.strictEqual(update.carrier, 'UPS');
+  assert.strictEqual(update.status, 'delivered');
+  assert.strictEqual(update.latestLocation, 'Prague, Czechia');
+  assert.strictEqual(update.lastEventText, 'Delivered to front door');
+  assert.strictEqual(update.lastEventTimeIso, '2026-10-24T15:30:00Z');
+  assert.strictEqual(update.estimatedDeliveryIso, '2026-10-24T18:00:00Z');
+
+  assert.ok(update.eventsJson);
+  const checkpoints: TrackingCheckpoint[] = JSON.parse(update.eventsJson);
+  assert.strictEqual(checkpoints.length, 3);
+  assert.strictEqual(checkpoints[0].description, 'Delivered to front door');
+  assert.strictEqual(checkpoints[1].description, 'Out for delivery');
+  assert.strictEqual(checkpoints[2].location, 'Nuremberg, Germany');
+
+  // Should return null for malformed entry without track_info
+  assert.strictEqual(extract17TrackUpdate({ number: '123' }), null);
+});
+
+test('renderEventCell renders empty placeholder, single event, and expandable details', () => {
+  // Case 1: Empty
+  const emptyPkg: PackageRecord = {
+    threadId: 'th-1',
+    lastGmailMessageId: 'msg-1',
+    merchant: 'Amazon',
+    status: 'ordered',
+    statusRank: 1,
+    updatedAtIso: '2026-10-20T10:00:00Z',
+  };
+  assert.strictEqual(renderEventCell(emptyPkg), '<span class="muted">-</span>');
+
+  // Case 2: Single event with location and timestamp
+  const singlePkg: PackageRecord = {
+    threadId: 'th-2',
+    lastGmailMessageId: 'msg-2',
+    merchant: 'Alza',
+    status: 'out_for_delivery',
+    statusRank: 3,
+    lastEventText: 'Ready for pickup at AlzaBox',
+    latestLocation: 'Prague 7',
+    lastEventTimeIso: '2026-10-25T11:45:00.000Z',
+    updatedAtIso: '2026-10-25T11:45:00.000Z',
+  };
+  const singleHtml = renderEventCell(singlePkg);
+  assert.ok(singleHtml.includes('class="event-cell"'));
+  assert.ok(singleHtml.includes('Ready for pickup at AlzaBox'));
+  assert.ok(singleHtml.includes('Prague 7'));
+  assert.ok(!singleHtml.includes('<details'));
+
+  // Case 3: Multiple checkpoints renders expandable <details>
+  const checkpoints: TrackingCheckpoint[] = [
+    { timeIso: '2026-10-24T15:30:00Z', description: 'Delivered', location: 'Prague' },
+    { timeIso: '2026-10-24T08:00:00Z', description: 'Out for delivery', location: 'Prague' },
+  ];
+  const multiPkg: PackageRecord = {
+    threadId: 'th-3',
+    lastGmailMessageId: 'msg-3',
+    merchant: 'AliExpress',
+    status: 'delivered',
+    statusRank: 4,
+    lastEventText: 'Delivered',
+    latestLocation: 'Prague',
+    lastEventTimeIso: '2026-10-24T15:30:00Z',
+    eventsJson: JSON.stringify(checkpoints),
+    updatedAtIso: '2026-10-24T15:30:00Z',
+  };
+  const multiHtml = renderEventCell(multiPkg);
+  assert.ok(multiHtml.includes('<details class="event-details">'));
+  assert.ok(multiHtml.includes('<summary>'));
+  assert.ok(multiHtml.includes('<ul class="event-timeline">'));
+  assert.ok(multiHtml.includes('Delivered'));
+  assert.ok(multiHtml.includes('Out for delivery'));
+  assert.ok(multiHtml.includes('class="cp-time"'));
+});
+
+test('updatePackageFromCarrier persists last_event_text, last_event_time_iso, and events_json', () => {
+  // Insert initial package
+  reconcilePackage({
+    threadId: 'th-persist-1',
+    messageId: 'msg-persist-1',
+    receivedAtIso: '2026-10-20T10:00:00Z',
+    shipment: {
+      isShipping: true,
+      trackingNumber: 'LP001234567890',
+      merchant: 'AliExpress',
+      status: 'shipped',
+    },
+  });
+
+  const checkpoints: TrackingCheckpoint[] = [
+    { timeIso: '2026-10-22T09:00:00Z', description: 'Departed sorting hub', location: 'Liege' },
+  ];
+
+  // Update from carrier
+  const updated = updatePackageFromCarrier({
+    trackingNumber: 'LP001234567890',
+    carrier: 'Cainiao',
+    status: 'shipped',
+    latestLocation: 'Liege, BE',
+    lastEventText: 'Departed sorting hub',
+    lastEventTimeIso: '2026-10-22T09:00:00Z',
+    eventsJson: JSON.stringify(checkpoints),
+  });
+
+  assert.strictEqual(updated, true);
+
+  const pkgs = getAllPackages();
+  assert.strictEqual(pkgs.length, 1);
+  const pkg = pkgs[0];
+
+  assert.strictEqual(pkg.carrier, 'Cainiao');
+  assert.strictEqual(pkg.latestLocation, 'Liege, BE');
+  assert.strictEqual(pkg.lastEventText, 'Departed sorting hub');
+  assert.strictEqual(pkg.last_event_text, 'Departed sorting hub');
+  assert.strictEqual(pkg.lastEventTimeIso, '2026-10-22T09:00:00Z');
+  assert.strictEqual(pkg.last_event_time_iso, '2026-10-22T09:00:00Z');
+  assert.strictEqual(pkg.eventsJson, JSON.stringify(checkpoints));
+  assert.strictEqual(pkg.events_json, JSON.stringify(checkpoints));
+});
+
+test('updatePackageFromCarrier matches by alt_tracking_numbers', () => {
+  // First insert with handover: primary DR4631417236E and alt AP00100104770983
+  reconcilePackage({
+    threadId: 'th-handover',
+    messageId: 'msg-1',
+    receivedAtIso: '2026-10-10T10:00:00Z',
+    shipment: {
+      isShipping: true,
+      orderId: 'ORDER-1234',
+      trackingNumber: 'AP00100104770983',
+      merchant: 'AliExpress',
+      status: 'shipped',
+    },
+  });
+
+  reconcilePackage({
+    threadId: 'th-handover',
+    messageId: 'msg-2',
+    receivedAtIso: '2026-10-12T10:00:00Z',
+    shipment: {
+      isShipping: true,
+      orderId: 'ORDER-1234',
+      trackingNumber: 'DR4631417236E',
+      merchant: 'AliExpress',
+      status: 'shipped',
+    },
+  });
+
+  // Now update carrier using origin AP00100104770983 (which is now in alt_tracking_numbers)
+  const ok = updatePackageFromCarrier({
+    trackingNumber: 'AP00100104770983',
+    status: 'out_for_delivery',
+    lastEventText: 'Out for delivery via Česká pošta',
+    latestLocation: 'Prague',
+  });
+
+  assert.strictEqual(ok, true);
+
+  const pkgs = getAllPackages();
+  assert.strictEqual(pkgs.length, 1);
+  assert.strictEqual(pkgs[0].status, 'out_for_delivery');
+  assert.strictEqual(pkgs[0].lastEventText, 'Out for delivery via Česká pošta');
+});

@@ -106,3 +106,33 @@ test('POST /api/webhook accepts payload', async () => {
   const json = (await res.json()) as { received: boolean };
   assert.strictEqual(json.received, true);
 });
+
+test('POST /api/packages/:id/status manually updates package status', async () => {
+  const pkg = reconcilePackage({
+    threadId: 'th-manual-1',
+    messageId: 'msg-manual-1',
+    receivedAtIso: '2026-11-02T10:00:00.000Z',
+    shipment: {
+      isShipping: true,
+      trackingNumber: 'TEST123456',
+      carrier: 'Carrier',
+      status: 'shipped',
+    },
+  });
+
+  const res = await fetch(`${baseUrl}/api/packages/${pkg.id}/status`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ status: 'delivered' }),
+  });
+
+  assert.strictEqual(res.status, 200);
+  const json = (await res.json()) as { success: boolean; status: string };
+  assert.strictEqual(json.success, true);
+  assert.strictEqual(json.status, 'delivered');
+
+  const getRes = await fetch(`${baseUrl}/api/packages`);
+  const list = (await getRes.json()) as Array<{ id: number; status: string }>;
+  const updated = list.find((p) => p.id === pkg.id);
+  assert.strictEqual(updated?.status, 'delivered');
+});

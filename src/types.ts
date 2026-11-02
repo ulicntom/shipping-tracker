@@ -58,6 +58,7 @@ export interface PackageRecord {
   lastGmailMessageId: string;
   orderId?: string | null;
   trackingNumber?: string | null;
+  altTrackingNumbers?: string[] | null;
   carrier?: string | null;
   merchant?: string | null;
   itemSummary?: string | null;
@@ -85,6 +86,7 @@ export interface ExtractedShipment {
   isShipping: boolean;
   orderId?: string | null;
   trackingNumber?: string | null;
+  altTrackingNumber?: string | null;
   carrier?: string | null;
   merchant?: string | null;
   itemSummary?: string | null;

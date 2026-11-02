@@ -145,3 +145,99 @@ test('reconcilePackage matches by merchant + order_id across different thread ID
   assert.strictEqual(p2.itemSummary, 'MacBook Air');
   assert.strictEqual(getAllPackages().length, 1);
 });
+
+test('reconcilePackage merges two previously separate records when tracking and order ID are linked', () => {
+  // Record 1: Order confirmation without tracking
+  const orderRecord = reconcilePackage({
+    threadId: 'uniqlo-order-thread',
+    messageId: 'uniqlo-order-msg',
+    receivedAtIso: '2026-10-19T10:00:00.000Z',
+    shipment: {
+      isShipping: true,
+      orderId: '0720009032610192351',
+      merchant: 'UNIQLO',
+      itemSummary: '2x Colorful Socks, 1x Half-Zip Pullover',
+      status: 'ordered',
+    },
+  });
+
+  // Record 2: Carrier notification with tracking but initially without order ID
+  const carrierRecord = reconcilePackage({
+    threadId: 'cpost-thread',
+    messageId: 'cpost-msg',
+    receivedAtIso: '2026-10-21T08:00:00.000Z',
+    shipment: {
+      isShipping: true,
+      trackingNumber: 'CE471904212DE',
+      carrier: 'Česká pošta',
+      status: 'out_for_delivery',
+    },
+  });
+
+  assert.notStrictEqual(orderRecord.id, carrierRecord.id, 'Initially two separate records');
+  assert.strictEqual(getAllPackages().length, 2);
+
+  // Email 3: Handover email linking BOTH order ID and tracking number
+  const merged = reconcilePackage({
+    threadId: 'dhl-thread',
+    messageId: 'dhl-msg',
+    receivedAtIso: '2026-10-22T09:00:00.000Z',
+    shipment: {
+      isShipping: true,
+      orderId: '0720009032610192351',
+      trackingNumber: 'CE471904212DE',
+      carrier: 'DHL',
+      merchant: 'UNIQLO',
+      status: 'out_for_delivery',
+    },
+  });
+
+  const all = getAllPackages();
+  assert.strictEqual(all.length, 1, 'Duplicate record must be deleted upon merging');
+  assert.strictEqual(merged.trackingNumber, 'CE471904212DE');
+  assert.strictEqual(merged.orderId, '0720009032610192351');
+  assert.strictEqual(merged.merchant, 'UNIQLO');
+  assert.strictEqual(merged.itemSummary, '2x Colorful Socks, 1x Half-Zip Pullover');
+  assert.strictEqual(merged.status, 'out_for_delivery');
+});
+
+test('reconcilePackage archives previous tracking number into altTrackingNumbers on carrier handover', () => {
+  // 1. Initial export leg (Cainiao)
+  const initial = reconcilePackage({
+    threadId: 'ali-export-thread',
+    messageId: 'ali-export-msg',
+    receivedAtIso: '2026-10-28T10:00:00.000Z',
+    shipment: {
+      isShipping: true,
+      orderId: '3077428918307671',
+      trackingNumber: 'AP00100104770983',
+      carrier: 'Cainiao',
+      merchant: 'AliExpress',
+      itemSummary: 'DualShock 4 USB Board',
+      status: 'shipped',
+    },
+  });
+
+  assert.strictEqual(initial.trackingNumber, 'AP00100104770983');
+  assert.deepStrictEqual(initial.altTrackingNumbers, []);
+
+  // 2. Destination domestic handover (Czech Post code assigned for same order)
+  const handover = reconcilePackage({
+    threadId: 'ali-domestic-thread',
+    messageId: 'ali-domestic-msg',
+    receivedAtIso: '2026-10-30T12:00:00.000Z',
+    shipment: {
+      isShipping: true,
+      orderId: '3077428918307671',
+      trackingNumber: 'DR4631417236E',
+      carrier: 'Česká pošta',
+      merchant: 'AliExpress',
+      status: 'shipped',
+    },
+  });
+
+  assert.strictEqual(handover.id, initial.id);
+  assert.strictEqual(handover.trackingNumber, 'DR4631417236E');
+  assert.ok(handover.altTrackingNumbers?.includes('AP00100104770983'), 'Old tracking number must be preserved in altTrackingNumbers');
+  assert.strictEqual(getAllPackages().length, 1);
+});

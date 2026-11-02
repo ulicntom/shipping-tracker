@@ -379,6 +379,22 @@ export function extractWithRegex(email: ParsedEmail): ExtractedShipment {
     orderId = genericOrderMatch[1].replace(/^#/, '');
   }
 
+  // Fallback to order ID extracted from URL link data
+  if (!orderId) {
+    const linkOrderMatch = fullText.match(/(?:\[Extracted Link Data\].*?Order ID:\s*|Order ID:\s*)([a-zA-Z0-9_-]{5,35})/i);
+    if (linkOrderMatch) {
+      orderId = linkOrderMatch[1];
+    }
+  }
+
+  // Fallback to tracking number extracted from URL link data
+  if (!trackingNumber) {
+    const linkTrackMatch = fullText.match(/(?:\[Extracted Link Data\].*?Tracking:\s*|Tracking:\s*)([a-zA-Z0-9]{6,35})/i);
+    if (linkTrackMatch) {
+      trackingNumber = linkTrackMatch[1];
+    }
+  }
+
   // 3. Merchant detection
   let merchant: string | null = null;
   const senderLower = email.sender.toLowerCase();
@@ -386,7 +402,12 @@ export function extractWithRegex(email: ParsedEmail): ExtractedShipment {
 
   if (senderLower.includes('amazon') || subjectLower.includes('amazon')) {
     merchant = 'Amazon';
-  } else if (senderLower.includes('uniqlo') || subjectLower.includes('uniqlo')) {
+  } else if (
+    senderLower.includes('uniqlo') ||
+    subjectLower.includes('uniqlo') ||
+    textLower.includes('uniqlo') ||
+    textLower.includes('arvato')
+  ) {
     merchant = 'UNIQLO';
   } else if (senderLower.includes('mchose') || subjectLower.includes('mchose')) {
     merchant = 'MCHOSE';

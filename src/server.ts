@@ -1,12 +1,25 @@
 import http from 'node:http';
-import { initDb, getAllPackages, markEmailProcessed, reconcilePackage } from './db.ts';
+import {
+  initDb,
+  getAllPackages,
+  markEmailProcessed,
+  reconcilePackage,
+  deduplicateExistingPackages,
+  setPackageStatus,
+} from './db.ts';
 import { getValidAccessToken, fetchUnreadShippingEmails } from './gmail.ts';
 import { extractShipment, getCarrierTrackingUrl } from './extractor.ts';
-import type { PackageRecord } from './types.ts';
+import { syncCarrierStatuses } from './carrier.ts';
+import type { PackageRecord, PackageStatus } from './types.ts';
 
 let isSyncing = false;
 
-export async function syncPipeline(): Promise<{ ingested: number; reconciled: number }> {
+export async function syncPipeline(): Promise<{
+  ingested: number;
+  reconciled: number;
+  deduplicated?: number;
+  carrierUpdates?: number;
+}> {
   if (isSyncing) {
     console.log('[SYNC] Sync already in progress, skipping duplicate run.');
     return { ingested: 0, reconciled: 0 };
@@ -51,8 +64,27 @@ export async function syncPipeline(): Promise<{ ingested: number; reconciled: nu
       }
     }
 
-    console.log(`[SYNC] Completed! Reconciled ${reconciledCount} package updates.`);
-    return { ingested: emails.length, reconciled: reconciledCount };
+    // Run retroactive deduplication & merge duplicate order/handover records
+    const dedupeRes = deduplicateExistingPackages();
+    if (dedupeRes.merged > 0) {
+      console.log(`[SYNC] Deduplicated and combined ${dedupeRes.merged} package records.`);
+    }
+
+    // Sync live carrier statuses for active shipments
+    const carrierRes = await syncCarrierStatuses();
+    if (carrierRes.updated > 0) {
+      console.log(`[SYNC] Updated ${carrierRes.updated} packages from live carrier queries.`);
+    }
+
+    console.log(
+      `[SYNC] Completed! Reconciled ${reconciledCount} email updates, ${dedupeRes.merged} merged, ${carrierRes.updated} carrier status updates.`
+    );
+    return {
+      ingested: emails.length,
+      reconciled: reconciledCount,
+      deduplicated: dedupeRes.merged,
+      carrierUpdates: carrierRes.updated,
+    };
   } finally {
     isSyncing = false;
   }
@@ -92,25 +124,45 @@ function renderDashboardHtml(packages: PackageRecord[]): string {
             <th>Carrier</th>
             <th>Tracking #</th>
             <th>Order ID</th>
-            <th>Last Location</th>
-            <th style="width: 140px;">Updated</th>
+            <th>Location / Event</th>
+            <th style="width: 130px;">Updated</th>
+            <th style="width: 100px;">Actions</th>
           </tr>
         </thead>
         <tbody>
           ${items
             .map((pkg) => {
               const url = getCarrierTrackingUrl(pkg.carrier, pkg.trackingNumber, pkg.orderId);
-              const trackLink = pkg.trackingNumber
+              let trackLink = pkg.trackingNumber
                 ? url
                   ? `<a href="${url}" target="_blank" rel="noopener noreferrer" class="mono">${pkg.trackingNumber}</a>`
                   : `<span class="mono">${pkg.trackingNumber}</span>`
                 : '<span class="meta-text">—</span>';
+
+              if (pkg.altTrackingNumbers && pkg.altTrackingNumbers.length > 0) {
+                const altLinks = pkg.altTrackingNumbers
+                  .map((alt) => {
+                    const u = getCarrierTrackingUrl(pkg.carrier, alt, pkg.orderId);
+                    return u
+                      ? `<a href="${u}" target="_blank" rel="noopener noreferrer" class="mono">${alt}</a>`
+                      : `<span class="mono">${alt}</span>`;
+                  })
+                  .join(', ');
+                trackLink += `<div class="meta-text" style="font-size: 0.8em; margin-top: 2px;">alt: ${altLinks}</div>`;
+              }
 
               const orderId = pkg.orderId
                 ? url && !pkg.trackingNumber
                   ? `<a href="${url}" target="_blank" rel="noopener noreferrer" class="mono">${pkg.orderId}</a>`
                   : `<span class="mono">${pkg.orderId}</span>`
                 : '<span class="meta-text">—</span>';
+
+              let locationCell = '<span class="meta-text">—</span>';
+              if (pkg.latestLocation && pkg.lastEventText) {
+                locationCell = `<div>${pkg.latestLocation}</div><div class="meta-text" style="font-size: 0.8em; margin-top: 2px;">${pkg.lastEventText}</div>`;
+              } else if (pkg.latestLocation || pkg.lastEventText) {
+                locationCell = `<div>${pkg.latestLocation || pkg.lastEventText}</div>`;
+              }
 
               const updatedDate = pkg.updatedAtIso
                 ? new Date(pkg.updatedAtIso).toLocaleString('en-US', {
@@ -121,6 +173,11 @@ function renderDashboardHtml(packages: PackageRecord[]): string {
                   })
                 : '—';
 
+              const actionBtn =
+                pkg.status !== 'delivered' && pkg.id
+                  ? `<button class="action-btn" onclick="markDelivered(${pkg.id})">Mark Delivered</button>`
+                  : '<span class="meta-text">—</span>';
+
               return `
                 <tr>
                   <td>${formatStatus(pkg.status)}</td>
@@ -129,8 +186,9 @@ function renderDashboardHtml(packages: PackageRecord[]): string {
                   <td>${pkg.carrier || '<span class="meta-text">—</span>'}</td>
                   <td>${trackLink}</td>
                   <td>${orderId}</td>
-                  <td>${pkg.latestLocation || '<span class="meta-text">—</span>'}</td>
+                  <td>${locationCell}</td>
                   <td class="meta-text">${updatedDate}</td>
+                  <td>${actionBtn}</td>
                 </tr>
               `;
             })
@@ -230,6 +288,24 @@ function renderDashboardHtml(packages: PackageRecord[]): string {
           button:hover { background: #e0e0e0; }
           button:active { background: #ccc; }
           button:disabled { opacity: 0.5; cursor: default; }
+          .action-btn {
+            font-size: 11px;
+            padding: 2px 7px;
+            border: 1px solid #999;
+            background: #f7f7f7;
+            cursor: pointer;
+            border-radius: 2px;
+            white-space: nowrap;
+          }
+          .action-btn:hover { background: #e8e8e8; }
+          @media (prefers-color-scheme: dark) {
+            .action-btn {
+              background: #262626;
+              border-color: #555;
+              color: #eee;
+            }
+            .action-btn:hover { background: #383838; }
+          }
         </style>
       </head>
       <body>
@@ -277,6 +353,24 @@ function renderDashboardHtml(packages: PackageRecord[]): string {
               btn.textContent = '↻ Sync Now';
             }
           }
+
+          async function markDelivered(id) {
+            if (!confirm('Mark package #' + id + ' as Delivered?')) return;
+            try {
+              const res = await fetch('/api/packages/' + id + '/status', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ status: 'delivered' }),
+              });
+              if (res.ok) {
+                window.location.reload();
+              } else {
+                alert('Failed to update package: ' + (await res.text()));
+              }
+            } catch (err) {
+              alert('Error: ' + err.message);
+            }
+          }
         </script>
       </body>
     </html>
@@ -301,6 +395,34 @@ export function createServer(): http.Server {
       const packages = getAllPackages();
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(packages));
+      return;
+    }
+
+    // POST /api/packages/:id/status -> Manual package status update (e.g. mark delivered)
+    const statusMatch = reqUrl.pathname.match(/^\/api\/packages\/([0-9]+)\/status$/);
+    if (req.method === 'POST' && statusMatch) {
+      const pkgId = Number(statusMatch[1]);
+      let body = '';
+      req.on('data', (chunk) => {
+        body += chunk;
+      });
+      req.on('end', () => {
+        try {
+          const payload = JSON.parse(body || '{}') as { status?: string };
+          const status = (payload.status || 'delivered') as PackageStatus;
+          const ok = setPackageStatus(pkgId, status);
+          if (ok) {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ success: true, id: pkgId, status }));
+          } else {
+            res.writeHead(404, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Package not found' }));
+          }
+        } catch {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Invalid JSON body' }));
+        }
+      });
       return;
     }
 
@@ -347,6 +469,9 @@ import { fileURLToPath } from 'node:url';
 // Start standalone server when executed directly as main script
 const isDirectExecution = Boolean(process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]);
 if (isDirectExecution) {
+  initDb();
+  deduplicateExistingPackages();
+
   const port = Number(process.env.PORT) || 3000;
   const server = createServer();
 

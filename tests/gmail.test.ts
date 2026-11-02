@@ -11,6 +11,7 @@ import {
 import { setEncryptionKey } from '../src/crypto.ts';
 import {
   cleanHtml,
+  extractUrlIdentifiers,
   extractMimeBodies,
   getValidAccessToken,
   fetchUnreadShippingEmails,
@@ -294,4 +295,22 @@ test('fetchUnreadShippingEmails queries Gmail, skips processed emails, and extra
   // Verify autoMark marked msg-2 and msg-3 as processed
   assert.strictEqual(isEmailProcessed('msg-2'), true);
   assert.strictEqual(isEmailProcessed('msg-3'), true);
+});
+
+test('extractUrlIdentifiers extracts AliExpress and Uniqlo tracking numbers and order IDs from links', () => {
+  const html = `
+    <div>
+      <p>Your package has an update.</p>
+      <a href="https://www.aliexpress.com/ssr/300002636/yzDkkRQK5D?o_ids=3077428918307671&tracelog=rowan">Track on AliExpress</a>
+      <a href="https://www.cpost.cz/sledovani-zasilky?parcelNumbers=DR4631417236E">Česká pošta</a>
+    </div>
+  `;
+
+  const { orderIds, trackingNumbers } = extractUrlIdentifiers(html);
+  assert.ok(orderIds.includes('3077428918307671'));
+  assert.ok(trackingNumbers.includes('DR4631417236E'));
+
+  const cleaned = cleanHtml(html);
+  assert.ok(cleaned.includes('Order ID: 3077428918307671'), 'Cleaned text must include extracted order ID');
+  assert.ok(cleaned.includes('Tracking: DR4631417236E'), 'Cleaned text must include extracted tracking number');
 });

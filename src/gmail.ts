@@ -102,10 +102,53 @@ export function extractMimeBodies(part?: GmailMessagePart): { plain: string[]; h
 }
 
 /**
- * Strips HTML tags, removes script/style/head/svg tags, converts <br> and </p> to newlines,
- * collapses multiple spaces/newlines, and slices the result to 4,000 characters.
+ * Extracts order IDs and tracking numbers embedded inside HTML attributes/links (e.g. AliExpress, Arvato/Uniqlo).
+ */
+export function extractUrlIdentifiers(html: string): { orderIds: string[]; trackingNumbers: string[] } {
+  const orderIds = new Set<string>();
+  const trackingNumbers = new Set<string>();
+
+  if (!html) return { orderIds: [], trackingNumbers: [] };
+
+  // 1. Direct query parameter matching in URLs
+  const oIdMatches = html.matchAll(/(?:o_ids|order_id|orderId|trade_order_id|order_number)=([a-zA-Z0-9_-]{5,35})/gi);
+  for (const m of oIdMatches) {
+    if (m[1]) orderIds.add(m[1]);
+  }
+
+  const trackMatches = html.matchAll(/(?:parcelNumbers|piececode|tracking_number|trackingNo|trackNumber)=([a-zA-Z0-9]{6,35})/gi);
+  for (const m of trackMatches) {
+    if (m[1]) trackingNumbers.add(m[1]);
+  }
+
+  // 2. Base64 tracking redirects (e.g. Arvato / Uniqlo tracking services)
+  const base64Matches = html.matchAll(/email-link-tracking\/([a-zA-Z0-9+/=]{20,})/gi);
+  for (const m of base64Matches) {
+    try {
+      const decoded = Buffer.from(m[1], 'base64').toString('utf-8');
+      const subOId = decoded.match(/(?:orderid|order_id)=([a-zA-Z0-9_-]{5,35})/i);
+      if (subOId && subOId[1]) orderIds.add(subOId[1]);
+      const subTrack = decoded.match(/(?:tracking|parcelNumbers|piececode)=([a-zA-Z0-9]{6,35})/i);
+      if (subTrack && subTrack[1]) trackingNumbers.add(subTrack[1]);
+    } catch {
+      // Ignore invalid base64 payloads
+    }
+  }
+
+  return {
+    orderIds: Array.from(orderIds),
+    trackingNumbers: Array.from(trackingNumbers),
+  };
+}
+
+/**
+ * Strips HTML tags, removes script/style/head/svg blocks, converts <br> and </p> to newlines,
+ * preserves order IDs and tracking codes from URLs, collapses whitespace, and slices to 4,000 chars.
  */
 export function cleanHtml(html: string): string {
+  // Extract identifiers from URLs before stripping tags
+  const { orderIds, trackingNumbers } = extractUrlIdentifiers(html);
+
   // 1. Remove <style>, <script>, <head>, and <svg> blocks
   let text = html.replace(/<(style|script|head|svg)\b[^>]*>[\s\S]*?<\/\1>/gi, '');
   text = text.replace(/<(style|script|head|svg)\b[^>]*\/>/gi, '');
@@ -133,6 +176,15 @@ export function cleanHtml(html: string): string {
     .map((line) => line.replace(/[^\S\r\n]+/g, ' ').trim())
     .filter((line) => line.length > 0)
     .join('\n');
+
+  // Append extracted link identifiers if found
+  const metaTokens: string[] = [];
+  if (orderIds.length > 0) metaTokens.push(...orderIds.map((o) => `Order ID: ${o}`));
+  if (trackingNumbers.length > 0) metaTokens.push(...trackingNumbers.map((t) => `Tracking: ${t}`));
+
+  if (metaTokens.length > 0) {
+    text += `\n[Extracted Link Data] ${metaTokens.join(' ')}`;
+  }
 
   // 5. Slice the final string to 4,000 characters
   return text.slice(0, 4000);
@@ -206,10 +258,23 @@ export async function fetchUnreadShippingEmails(
 
     // If text/plain is at least 100 characters long, use it; otherwise use cleaned text/html
     let cleanBody = '';
+    const htmlText = html.join('\n');
     if (plainText.length >= 100) {
       cleanBody = plainText;
+      if (htmlText) {
+        const { orderIds, trackingNumbers } = extractUrlIdentifiers(htmlText);
+        const metaTokens: string[] = [];
+        for (const o of orderIds) {
+          if (!cleanBody.includes(o)) metaTokens.push(`Order ID: ${o}`);
+        }
+        for (const t of trackingNumbers) {
+          if (!cleanBody.includes(t)) metaTokens.push(`Tracking: ${t}`);
+        }
+        if (metaTokens.length > 0) {
+          cleanBody += `\n[Extracted Link Data] ${metaTokens.join(' ')}`;
+        }
+      }
     } else {
-      const htmlText = html.join('\n');
       cleanBody = cleanHtml(htmlText);
     }
 

@@ -1,0 +1,30 @@
+{
+  "name": "shipping-tracker",
+  "version": "1.0.0",
+  "description": "Zero-dependency TypeScript module for shipping email ingestion with Gmail and native SQLite",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "test": "node --env-file-if-exists=.env --test tests/**/*.test.ts",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc",
+    "gen-key": "node -e \"console.log(require('node:crypto').randomBytes(32).toString('hex'))\"",
+    "auth": "node --env-file-if-exists=.env scripts/auth.ts",
+    "fetch": "node --env-file-if-exists=.env scripts/fetch-emails.ts"
+  },
+  "keywords": [
+    "gmail",
+    "oauth2",
+    "shipping",
+    "sqlite",
+    "typescript"
+  ],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {},
+  "devDependencies": {
+    "@types/node": "^22.13.0",
+    "typescript": "^5.7.3"
+  }
+}

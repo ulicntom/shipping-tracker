@@ -4,8 +4,6 @@ import { encryptPayload, decryptPayload } from './crypto.ts';
 import type { OAuthTokens, PackageRecord, ExtractedShipment, PackageStatus, CarrierWebhookUpdate } from './types.ts';
 import { STATUS_RANKS } from './types.ts';
 
-export type { CarrierWebhookUpdate };
-
 let currentDb: DatabaseSync | null = null;
 
 export function initDb(dbPath: string = process.env.TRACKER_DB_PATH || 'tracker.sqlite'): DatabaseSync {

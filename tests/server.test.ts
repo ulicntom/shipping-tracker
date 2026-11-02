@@ -1,7 +1,8 @@
 import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert';
 import type { AddressInfo } from 'node:net';
-import { createServer, getCarrierTrackingUrl } from '../src/server.ts';
+import { createServer } from '../src/server.ts';
+import { getCarrierTrackingUrl } from '../src/extractor.ts';
 import { initDb, closeDb, reconcilePackage } from '../src/db.ts';
 
 let server: ReturnType<typeof createServer>;

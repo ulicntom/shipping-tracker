@@ -1,8 +1,6 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { BatchExtractionResult, ExtractedShipment, PackageStatus, ParsedEmail } from './types.ts';
 
-export type { BatchExtractionResult };
-
 const MIN_GEMINI_INTERVAL_MS = 4_200;
 let lastGeminiCallMs = 0;
 
@@ -69,7 +67,7 @@ export async function extractBatchWithGemini(
 
   const results = new Map<string, BatchExtractionResult>();
   const batchSize = 10;
-  const model = process.env.GEMINI_MODEL ?? 'gemini-2.5-flash';
+  const model = process.env.GEMINI_MODEL ?? 'gemini-3.5-flash';
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
 
   for (let i = 0; i < emails.length; i += batchSize) {
@@ -165,7 +163,7 @@ export async function extractWithGemini(
 ): Promise<ExtractedShipment> {
   await paceGeminiRequest(MIN_GEMINI_INTERVAL_MS);
 
-  const model = process.env.GEMINI_MODEL ?? 'gemini-2.0-flash';
+  const model = process.env.GEMINI_MODEL ?? 'gemini-3.5-flash';
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
 
   const prompt = `Analyze this email and extract parcel delivery and order information.

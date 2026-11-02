@@ -1,8 +1,10 @@
 import { DatabaseSync } from 'node:sqlite';
 import { chmodSync, existsSync } from 'node:fs';
 import { encryptPayload, decryptPayload } from './crypto.ts';
-import type { OAuthTokens, PackageRecord, ExtractedShipment, PackageStatus } from './types.ts';
+import type { OAuthTokens, PackageRecord, ExtractedShipment, PackageStatus, CarrierWebhookUpdate } from './types.ts';
 import { STATUS_RANKS } from './types.ts';
+
+export type { CarrierWebhookUpdate };
 
 let currentDb: DatabaseSync | null = null;
 
@@ -52,7 +54,10 @@ export function initDb(dbPath: string = process.env.TRACKER_DB_PATH || 'tracker.
       status_rank INTEGER NOT NULL DEFAULT 1,
       latest_location TEXT,
       ordered_at_iso TEXT,
-      updated_at_iso TEXT NOT NULL DEFAULT ''
+      updated_at_iso TEXT NOT NULL DEFAULT '',
+      estimated_delivery_iso TEXT,
+      tracker_registered INTEGER NOT NULL DEFAULT 0,
+      last_event_text TEXT
     );
   `);
 
@@ -73,6 +78,9 @@ export function initDb(dbPath: string = process.env.TRACKER_DB_PATH || 'tracker.
     if (!pkgColNames.has('latest_location')) currentDb.exec("ALTER TABLE packages ADD COLUMN latest_location TEXT;");
     if (!pkgColNames.has('ordered_at_iso')) currentDb.exec("ALTER TABLE packages ADD COLUMN ordered_at_iso TEXT;");
     if (!pkgColNames.has('updated_at_iso')) currentDb.exec("ALTER TABLE packages ADD COLUMN updated_at_iso TEXT DEFAULT '';");
+    if (!pkgColNames.has('estimated_delivery_iso')) currentDb.exec("ALTER TABLE packages ADD COLUMN estimated_delivery_iso TEXT;");
+    if (!pkgColNames.has('tracker_registered')) currentDb.exec("ALTER TABLE packages ADD COLUMN tracker_registered INTEGER NOT NULL DEFAULT 0;");
+    if (!pkgColNames.has('last_event_text')) currentDb.exec("ALTER TABLE packages ADD COLUMN last_event_text TEXT;");
   }
 
   // Create indices after columns are guaranteed to exist
@@ -187,6 +195,9 @@ interface RawPackageRow {
   latest_location: string | null;
   ordered_at_iso: string | null;
   updated_at_iso: string;
+  estimated_delivery_iso?: string | null;
+  tracker_registered?: number;
+  last_event_text?: string | null;
 }
 
 function mapRowToPackage(row: RawPackageRow): PackageRecord {
@@ -204,6 +215,9 @@ function mapRowToPackage(row: RawPackageRow): PackageRecord {
     latestLocation: row.latest_location,
     orderedAtIso: row.ordered_at_iso,
     updatedAtIso: row.updated_at_iso,
+    estimatedDeliveryIso: row.estimated_delivery_iso ?? null,
+    trackerRegistered: row.tracker_registered ?? 0,
+    lastEventText: row.last_event_text ?? null,
   };
 }
 
@@ -357,4 +371,71 @@ export function getPackageById(id: number): PackageRecord | null {
   const db = getDb();
   const row = db.prepare('SELECT * FROM packages WHERE id = ?').get(id) as unknown as RawPackageRow | undefined;
   return row ? mapRowToPackage(row) : null;
+}
+
+export function getUnregisteredPackages(): Array<{ id: number; tracking_number: string; carrier: string | null }> {
+  const db = getDb();
+  return db.prepare(`
+    SELECT id, tracking_number, carrier
+    FROM packages
+    WHERE tracking_number IS NOT NULL
+      AND tracking_number != ''
+      AND tracker_registered = 0
+      AND status != 'delivered'
+  `).all() as unknown as Array<{ id: number; tracking_number: string; carrier: string | null }>;
+}
+
+export function getActiveTrackedPackages(): Array<{ id: number; tracking_number: string; carrier: string | null; status: PackageStatus }> {
+  const db = getDb();
+  return db.prepare(`
+    SELECT id, tracking_number, carrier, status
+    FROM packages
+    WHERE tracking_number IS NOT NULL
+      AND tracking_number != ''
+      AND status != 'delivered'
+  `).all() as unknown as Array<{ id: number; tracking_number: string; carrier: string | null; status: PackageStatus }>;
+}
+
+export function markPackageRegistered(trackingNumber: string): void {
+  const db = getDb();
+  db.prepare(`
+    UPDATE packages SET tracker_registered = 1 WHERE tracking_number = ?
+  `).run(trackingNumber);
+}
+
+export function updatePackageFromCarrier(update: CarrierWebhookUpdate): boolean {
+  const db = getDb();
+  const existing = db.prepare(`
+    SELECT id, status, status_rank FROM packages WHERE tracking_number = ?
+  `).get(update.trackingNumber) as { id: number; status: PackageStatus; status_rank: number } | undefined;
+
+  if (!existing) return false;
+
+  const incomingRank = STATUS_RANKS[update.status] ?? existing.status_rank;
+  const nextRank = Math.max(existing.status_rank, incomingRank);
+  const nextStatus = incomingRank >= existing.status_rank ? update.status : existing.status;
+  const nowIso = update.updatedAtIso ?? new Date().toISOString();
+
+  db.prepare(`
+    UPDATE packages SET
+      carrier = COALESCE(NULLIF(?, ''), carrier),
+      status = ?,
+      status_rank = ?,
+      latest_location = COALESCE(NULLIF(?, ''), latest_location),
+      last_event_text = COALESCE(NULLIF(?, ''), last_event_text),
+      estimated_delivery_iso = COALESCE(NULLIF(?, ''), estimated_delivery_iso),
+      updated_at_iso = MAX(updated_at_iso, ?)
+    WHERE id = ?
+  `).run(
+    update.carrier ?? '',
+    nextStatus,
+    nextRank,
+    update.latestLocation ?? '',
+    update.lastEventText ?? '',
+    update.estimatedDeliveryIso ?? '',
+    nowIso,
+    existing.id
+  );
+
+  return true;
 }

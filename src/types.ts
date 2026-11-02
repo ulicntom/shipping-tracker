@@ -66,6 +66,19 @@ export interface PackageRecord {
   latestLocation?: string | null;
   orderedAtIso?: string | null;
   updatedAtIso: string;
+  estimatedDeliveryIso?: string | null;
+  trackerRegistered?: number;
+  lastEventText?: string | null;
+}
+
+export interface CarrierWebhookUpdate {
+  trackingNumber: string;
+  carrier?: string;
+  status: PackageStatus;
+  latestLocation?: string;
+  lastEventText?: string;
+  estimatedDeliveryIso?: string;
+  updatedAtIso?: string;
 }
 
 export interface ExtractedShipment {

@@ -1,40 +1,12 @@
 import http from 'node:http';
 import { initDb, getAllPackages, markEmailProcessed, reconcilePackage } from './db.ts';
 import { getValidAccessToken, fetchUnreadShippingEmails } from './gmail.ts';
-import { extractShipment } from './extractor.ts';
+import { extractShipment, getCarrierTrackingUrl } from './extractor.ts';
 import type { PackageRecord } from './types.ts';
 
+export { getCarrierTrackingUrl };
+
 let isSyncing = false;
-
-export function getCarrierTrackingUrl(
-  carrier?: string | null,
-  tracking?: string | null,
-  orderId?: string | null
-): string | null {
-  if (!tracking || tracking.trim().length === 0) {
-    if (orderId && carrier?.toLowerCase().includes('amazon')) {
-      return `https://www.amazon.com/your-orders/orders?search=${encodeURIComponent(orderId)}`;
-    }
-    return null;
-  }
-
-  const clean = tracking.trim();
-  const c = (carrier || '').toLowerCase();
-
-  if (c.includes('ups') || clean.startsWith('1Z')) {
-    return `https://www.ups.com/track?tracknum=${encodeURIComponent(clean)}`;
-  }
-  if (c.includes('fedex')) {
-    return `https://www.fedex.com/fedextrack/?trknbr=${encodeURIComponent(clean)}`;
-  }
-  if (c.includes('usps') || clean.startsWith('94') || clean.startsWith('92')) {
-    return `https://tools.usps.com/go/TrackConfirmAction?tLabels=${encodeURIComponent(clean)}`;
-  }
-  if (c.includes('dhl')) {
-    return `https://www.dhl.com/en/express/tracking.html?AWB=${encodeURIComponent(clean)}`;
-  }
-  return `https://www.google.com/search?q=${encodeURIComponent(clean + ' tracking')}`;
-}
 
 export async function syncPipeline(): Promise<{ ingested: number; reconciled: number }> {
   if (isSyncing) {

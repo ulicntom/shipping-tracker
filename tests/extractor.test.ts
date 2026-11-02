@@ -1,6 +1,12 @@
 import { test, afterEach } from 'node:test';
 import assert from 'node:assert';
-import { extractWithRegex, extractWithGemini, extractShipment } from '../src/extractor.ts';
+import {
+  extractWithRegex,
+  extractWithGemini,
+  extractShipment,
+  extractBatchWithGemini,
+  getCarrierTrackingUrl,
+} from '../src/extractor.ts';
 import type { ParsedEmail } from '../src/types.ts';
 
 const originalFetch = globalThis.fetch;
@@ -134,4 +140,172 @@ test('extractShipment falls back to regex when GEMINI_API_KEY is not set', async
   const result = await extractShipment(email);
   assert.strictEqual(result.trackingNumber, '1Z12345E0205271688');
   assert.strictEqual(result.carrier, 'UPS');
+});
+
+test('extractWithRegex identifies European and Czech carriers', () => {
+  // Packeta / Zasilkovna
+  const packetaEmail: ParsedEmail = {
+    gmailMessageId: 'msg-packeta',
+    threadId: 'th-packeta',
+    subject: 'Zásilkovna: Vaše zásilka Z1234567890 je na cestě k vám',
+    sender: 'info@zasilkovna.cz',
+    receivedAtIso: '2026-11-02T10:00:00.000Z',
+    cleanBody: 'Vaše zásilka s číslem Z1234567890 byla odeslána obchodem Alza.',
+  };
+  const packetaRes = extractWithRegex(packetaEmail);
+  assert.strictEqual(packetaRes.isShipping, true);
+  assert.strictEqual(packetaRes.trackingNumber, 'Z1234567890');
+  assert.strictEqual(packetaRes.carrier, 'Packeta');
+  assert.strictEqual(packetaRes.merchant, 'Alza');
+  assert.strictEqual(packetaRes.status, 'out_for_delivery');
+
+  // PPL
+  const pplEmail: ParsedEmail = {
+    gmailMessageId: 'msg-ppl',
+    threadId: 'th-ppl',
+    subject: 'PPL: Informace o doručení zásilky 41234567890',
+    sender: 'info@ppl.cz',
+    receivedAtIso: '2026-11-02T10:00:00.000Z',
+    cleanBody: 'Zásilka 41234567890 byla úspěšně doručena.',
+  };
+  const pplRes = extractWithRegex(pplEmail);
+  assert.strictEqual(pplRes.trackingNumber, '41234567890');
+  assert.strictEqual(pplRes.carrier, 'PPL');
+  assert.strictEqual(pplRes.status, 'delivered');
+
+  // Ceska Posta / Balikovna
+  const cpEmail: ParsedEmail = {
+    gmailMessageId: 'msg-cp',
+    threadId: 'th-cp',
+    subject: 'Balíkovna: Balík DR1234567890C byl připraven k vyzvednutí',
+    sender: 'balikovna@cpost.cz',
+    receivedAtIso: '2026-11-02T10:00:00.000Z',
+    cleanBody: 'Číslo balíku: DR1234567890C. Připraveno k vyzvednutí v AlzaBoxu.',
+  };
+  const cpRes = extractWithRegex(cpEmail);
+  assert.strictEqual(cpRes.trackingNumber, 'DR1234567890C');
+  assert.strictEqual(cpRes.carrier, 'Balíkovna');
+  assert.strictEqual(cpRes.status, 'out_for_delivery');
+});
+
+test('getCarrierTrackingUrl generates accurate links for European carriers and fallback', () => {
+  assert.strictEqual(
+    getCarrierTrackingUrl('Packeta', 'Z1234567890'),
+    'https://tracking.packeta.com/en/?id=Z1234567890'
+  );
+  assert.strictEqual(
+    getCarrierTrackingUrl('PPL', '41234567890'),
+    'https://www.ppl.cz/vyhledat-zasilku?shipmentId=41234567890'
+  );
+  assert.strictEqual(
+    getCarrierTrackingUrl('DPD', '01234567890123'),
+    'https://tracking.dpd.de/status/en_US/parcel/01234567890123'
+  );
+  assert.strictEqual(
+    getCarrierTrackingUrl('GLS', '12345678901'),
+    'https://gls-group.com/GROUP/en/parcel-tracking?match=12345678901'
+  );
+  assert.strictEqual(
+    getCarrierTrackingUrl('Česká pošta', 'DR1234567890C'),
+    'https://www.postaonline.cz/trackandtrace/-/zasilka/cislo?parcelNumbers=DR1234567890C'
+  );
+  assert.strictEqual(
+    getCarrierTrackingUrl('Unknown Courier', 'XYZ987654321'),
+    'https://t.17track.net/en#nums=XYZ987654321'
+  );
+  assert.strictEqual(
+    getCarrierTrackingUrl('Amazon', '', '112-9988776-5544332'),
+    'https://www.amazon.com/your-orders/orders?search=112-9988776-5544332'
+  );
+});
+
+test('extractBatchWithGemini chunks emails, handles retry on 429, and returns map', async () => {
+  let callCount = 0;
+  let receivedBodies: string[] = [];
+
+  globalThis.fetch = async (_url, options) => {
+    callCount++;
+    receivedBodies.push(String(options?.body));
+
+    if (callCount === 1) {
+      // Simulate rate limit 429 with retry-after: 0
+      return new Response(JSON.stringify({ error: 'rate limited' }), {
+        status: 429,
+        headers: { 'retry-after': '0' },
+      });
+    }
+
+    return new Response(
+      JSON.stringify({
+        candidates: [
+          {
+            content: {
+              parts: [
+                {
+                  text: JSON.stringify([
+                    {
+                      gmailMessageId: 'msg-batch-1',
+                      isShipping: true,
+                      shipments: [
+                        {
+                          orderId: 'ORDER-1',
+                          trackingNumber: '1Z1111111111111111',
+                          carrier: 'UPS',
+                          merchant: 'Nike',
+                          itemSummary: 'Air Max 90',
+                          status: 'shipped',
+                        },
+                      ],
+                    },
+                    {
+                      gmailMessageId: 'msg-batch-2',
+                      isShipping: false,
+                      shipments: [],
+                    },
+                  ]),
+                },
+              ],
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  };
+
+  const emails: ParsedEmail[] = [
+    {
+      gmailMessageId: 'msg-batch-1',
+      threadId: 'th-1',
+      subject: 'Nike Order Dispatched',
+      sender: 'orders@nike.com',
+      receivedAtIso: '2026-11-02T10:00:00.000Z',
+      cleanBody: 'Your shoes have shipped with UPS tracking 1Z1111111111111111',
+    },
+    {
+      gmailMessageId: 'msg-batch-2',
+      threadId: 'th-2',
+      subject: 'Your Uber Eats Receipt',
+      sender: 'receipts@uber.com',
+      receivedAtIso: '2026-11-02T11:00:00.000Z',
+      cleanBody: 'Thank you for your burger order from Uber Eats.',
+    },
+  ];
+
+  const resultMap = await extractBatchWithGemini(emails, 'dummy-key');
+  assert.strictEqual(callCount, 2); // 1 retry + 1 success
+  assert.strictEqual(resultMap.size, 2);
+
+  const res1 = resultMap.get('msg-batch-1');
+  assert.ok(res1);
+  assert.strictEqual(res1.isShipping, true);
+  assert.strictEqual(res1.shipments.length, 1);
+  assert.strictEqual(res1.shipments[0].trackingNumber, '1Z1111111111111111');
+  assert.strictEqual(res1.shipments[0].carrier, 'UPS');
+  assert.strictEqual(res1.shipments[0].merchant, 'Nike');
+
+  const res2 = resultMap.get('msg-batch-2');
+  assert.ok(res2);
+  assert.strictEqual(res2.isShipping, false);
+  assert.strictEqual(res2.shipments.length, 0);
 });

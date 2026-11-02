@@ -91,3 +91,9 @@ export interface ExtractedShipment {
   status: PackageStatus;
   latestLocation?: string | null;
 }
+
+export interface BatchExtractionResult {
+  gmailMessageId: string;
+  isShipping: boolean;
+  shipments: ExtractedShipment[];
+}

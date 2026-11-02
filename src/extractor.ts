@@ -1,18 +1,159 @@
-import { setTimeout } from 'node:timers/promises';
-import type { ExtractedShipment, PackageStatus, ParsedEmail } from './types.ts';
+import { setTimeout as sleep } from 'node:timers/promises';
+import type { BatchExtractionResult, ExtractedShipment, PackageStatus, ParsedEmail } from './types.ts';
 
-let lastGeminiCallTime = 0;
+export type { BatchExtractionResult };
+
+const MIN_GEMINI_INTERVAL_MS = 4_200;
+let lastGeminiCallMs = 0;
 
 /**
  * Ensures at least `minDelayMs` has passed between Gemini API calls to stay within free-tier rate limits (15 RPM).
  */
-async function paceGeminiRequest(minDelayMs: number = 4000): Promise<void> {
-  const now = Date.now();
-  const timeSinceLastCall = now - lastGeminiCallTime;
-  if (timeSinceLastCall < minDelayMs) {
-    await setTimeout(minDelayMs - timeSinceLastCall);
+async function paceGeminiRequest(minDelayMs: number = MIN_GEMINI_INTERVAL_MS): Promise<void> {
+  const elapsed = Date.now() - lastGeminiCallMs;
+  if (elapsed < minDelayMs) {
+    await sleep(minDelayMs - elapsed);
   }
-  lastGeminiCallTime = Date.now();
+  lastGeminiCallMs = Date.now();
+}
+
+const BATCH_SYSTEM_INSTRUCTION = `You extract physical parcel tracking data from emails.
+For each input email, set isShipping=true ONLY for e-commerce order confirmations or parcel shipping updates for physical goods sent via postal or courier services.
+Set isShipping=false for:
+- Restaurant or grocery deliveries (Uber Eats, Wolt, Bolt Food, DoorDash, Rohlik, Kosik)
+- Digital purchases, Steam games, software licenses, SaaS invoices, bank statements
+- Airline tickets, train tickets, hotel bookings, event tickets
+- Marketing newsletters, discount promos, or review requests
+If a single email contains multiple tracking numbers, output one entry per tracking number in the shipments array.`;
+
+const BATCH_RESPONSE_SCHEMA = {
+  type: 'ARRAY',
+  items: {
+    type: 'OBJECT',
+    properties: {
+      gmailMessageId: { type: 'STRING' },
+      isShipping: { type: 'BOOLEAN' },
+      shipments: {
+        type: 'ARRAY',
+        items: {
+          type: 'OBJECT',
+          properties: {
+            orderId: { type: 'STRING' },
+            trackingNumber: { type: 'STRING' },
+            carrier: { type: 'STRING' },
+            merchant: { type: 'STRING' },
+            itemSummary: { type: 'STRING' },
+            status: {
+              type: 'STRING',
+              enum: ['ordered', 'shipped', 'out_for_delivery', 'delivered', 'exception'],
+            },
+          },
+          required: ['orderId', 'trackingNumber', 'carrier', 'merchant', 'itemSummary', 'status'],
+        },
+      },
+    },
+    required: ['gmailMessageId', 'isShipping', 'shipments'],
+  },
+};
+
+/**
+ * Batched Gemini extraction: sends up to 10 emails in a single request with Retry-After backoff.
+ */
+export async function extractBatchWithGemini(
+  emails: ParsedEmail[],
+  apiKey = process.env.GEMINI_API_KEY
+): Promise<Map<string, BatchExtractionResult>> {
+  if (!apiKey) {
+    throw new Error('GEMINI_API_KEY is required for batch Gemini extraction');
+  }
+
+  const results = new Map<string, BatchExtractionResult>();
+  const batchSize = 10;
+  const model = process.env.GEMINI_MODEL ?? 'gemini-2.5-flash';
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
+
+  for (let i = 0; i < emails.length; i += batchSize) {
+    const chunk = emails.slice(i, i + batchSize);
+    const promptPayload = chunk.map((e) => ({
+      gmailMessageId: e.gmailMessageId,
+      sender: e.sender,
+      subject: e.subject,
+      receivedAtIso: e.receivedAtIso,
+      body: e.cleanBody,
+    }));
+
+    const requestBody = {
+      systemInstruction: { parts: [{ text: BATCH_SYSTEM_INSTRUCTION }] },
+      contents: [{ role: 'user', parts: [{ text: JSON.stringify(promptPayload) }] }],
+      generationConfig: {
+        temperature: 0,
+        responseMimeType: 'application/json',
+        responseSchema: BATCH_RESPONSE_SCHEMA,
+      },
+    };
+
+    let parsedChunk: BatchExtractionResult[] = [];
+    for (let attempt = 0; attempt <= 3; attempt++) {
+      const elapsed = Date.now() - lastGeminiCallMs;
+      if (elapsed < MIN_GEMINI_INTERVAL_MS) {
+        await sleep(MIN_GEMINI_INTERVAL_MS - elapsed);
+      }
+      lastGeminiCallMs = Date.now();
+
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(requestBody),
+        signal: AbortSignal.timeout(30_000),
+      });
+
+      if (res.ok) {
+        const data = (await res.json()) as {
+          candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+        };
+        const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text ?? '[]';
+        parsedChunk = JSON.parse(rawText) as BatchExtractionResult[];
+        break;
+      }
+
+      if (res.status === 429 || res.status >= 500) {
+        if (attempt === 3) {
+          throw new Error(`Gemini API HTTP ${res.status} after 3 retries`);
+        }
+        const retryHeader = Number(res.headers.get('retry-after'));
+        const waitMs =
+          !Number.isNaN(retryHeader) && retryHeader > 0
+            ? retryHeader * 1000
+            : Math.pow(2, attempt + 1) * 2000;
+        await sleep(waitMs);
+        continue;
+      }
+
+      const errBody = await res.text();
+      throw new Error(`Gemini API non-retryable error (${res.status}): ${errBody}`);
+    }
+
+    for (const item of parsedChunk) {
+      const normalizedShipments: ExtractedShipment[] = (item.shipments || []).map((s) => ({
+        isShipping: Boolean(item.isShipping),
+        orderId: s.orderId?.trim() ? s.orderId.trim() : null,
+        trackingNumber: s.trackingNumber?.trim() ? s.trackingNumber.trim() : null,
+        carrier: s.carrier?.trim() ? s.carrier.trim() : null,
+        merchant: s.merchant?.trim() ? s.merchant.trim() : null,
+        itemSummary: s.itemSummary?.trim() ? s.itemSummary.trim() : null,
+        status: (s.status as PackageStatus) || 'ordered',
+        latestLocation: s.latestLocation?.trim() ? s.latestLocation.trim() : null,
+      }));
+
+      results.set(item.gmailMessageId, {
+        gmailMessageId: item.gmailMessageId,
+        isShipping: Boolean(item.isShipping),
+        shipments: normalizedShipments,
+      });
+    }
+  }
+
+  return results;
 }
 
 /**
@@ -22,9 +163,10 @@ export async function extractWithGemini(
   email: ParsedEmail,
   apiKey: string
 ): Promise<ExtractedShipment> {
-  await paceGeminiRequest(4000);
+  await paceGeminiRequest(MIN_GEMINI_INTERVAL_MS);
 
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${apiKey}`;
+  const model = process.env.GEMINI_MODEL ?? 'gemini-2.0-flash';
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
 
   const prompt = `Analyze this email and extract parcel delivery and order information.
 Email Subject: ${email.subject}
@@ -129,19 +271,29 @@ ${email.cleanBody}`;
 
 /**
  * Deterministic regex and heuristic extractor for offline or fallback operation.
+ * Supports UPS, FedEx, USPS, DHL, Amazon Logistics, and European/Czech carriers
+ * (Zásilkovna / Packeta, PPL, DPD, GLS, Česká pošta / Balíkovna).
  */
 export function extractWithRegex(email: ParsedEmail): ExtractedShipment {
   const fullText = `${email.subject}\n${email.sender}\n${email.cleanBody}`;
+  const textLower = fullText.toLowerCase();
 
-  // 1. Carrier tracking numbers
+  // 1. Carrier tracking numbers & Carrier detection
   let trackingNumber: string | null = null;
   let carrier: string | null = null;
 
   const upsMatch = fullText.match(/\b(1Z[0-9A-Z]{16})\b/i);
-  const uspsMatch = fullText.match(/\b(94[0-9]{20}|92[0-9]{20}|[A-Z]{2}[0-9]{9}US)\b/i);
+  const uspsMatch = fullText.match(/\b(94[0-9]{20}|92[0-9]{20}|93[0-9]{20}|[A-Z]{2}[0-9]{9}US)\b/i);
   const fedexMatch = fullText.match(/\b([0-9]{12}|[0-9]{15}|[0-9]{20})\b/);
   const amazonTbaMatch = fullText.match(/\b(TBA[0-9]{12})\b/i);
   const dhlMatch = fullText.match(/\b([0-9]{10})\b/);
+
+  // European / Czech carriers
+  const packetaMatch = fullText.match(/\b(Z[0-9]{9,10})\b/i);
+  const ceskaPostaMatch = fullText.match(/\b(DR[0-9]{9,10}[A-Z]{1,2}|NP[0-9]{9,10}[A-Z]{1,2}|RR[0-9]{9}[A-Z]{2}|BA[0-9]{10}[A-Z]{1,2})\b/i);
+  const pplMatch = fullText.match(/\b([0-9]{11})\b/);
+  const dpdMatch = fullText.match(/\b([0-9]{14})\b/);
+  const glsMatch = fullText.match(/\b([0-9]{11,12})\b/);
 
   if (upsMatch) {
     trackingNumber = upsMatch[1];
@@ -149,13 +301,28 @@ export function extractWithRegex(email: ParsedEmail): ExtractedShipment {
   } else if (amazonTbaMatch) {
     trackingNumber = amazonTbaMatch[1];
     carrier = 'Amazon Logistics';
+  } else if (packetaMatch || ((textLower.includes('packeta') || textLower.includes('zasilkovna') || textLower.includes('zásilkovna')) && fullText.match(/\b([0-9]{10})\b/))) {
+    trackingNumber = packetaMatch ? packetaMatch[1] : fullText.match(/\b([0-9]{10})\b/)![1];
+    carrier = 'Packeta';
+  } else if (ceskaPostaMatch) {
+    trackingNumber = ceskaPostaMatch[1];
+    carrier = textLower.includes('balíkovna') || textLower.includes('balikovna') ? 'Balíkovna' : 'Česká pošta';
+  } else if (pplMatch && (textLower.includes('ppl') || textLower.includes('ppl.cz'))) {
+    trackingNumber = pplMatch[1];
+    carrier = 'PPL';
+  } else if (dpdMatch && textLower.includes('dpd')) {
+    trackingNumber = dpdMatch[1];
+    carrier = 'DPD';
+  } else if (glsMatch && textLower.includes('gls')) {
+    trackingNumber = glsMatch[1];
+    carrier = 'GLS';
   } else if (uspsMatch) {
     trackingNumber = uspsMatch[1];
     carrier = 'USPS';
-  } else if (fedexMatch && (fullText.includes('FedEx') || fullText.includes('fedex'))) {
+  } else if (fedexMatch && textLower.includes('fedex')) {
     trackingNumber = fedexMatch[1];
     carrier = 'FedEx';
-  } else if (dhlMatch && (fullText.includes('DHL') || fullText.includes('dhl'))) {
+  } else if (dhlMatch && textLower.includes('dhl')) {
     trackingNumber = dhlMatch[1];
     carrier = 'DHL Express';
   }
@@ -163,7 +330,7 @@ export function extractWithRegex(email: ParsedEmail): ExtractedShipment {
   // 2. Order ID
   let orderId: string | null = null;
   const amazonOrderMatch = fullText.match(/\b([0-9]{3}-[0-9]{7}-[0-9]{7})\b/);
-  const genericOrderMatch = fullText.match(/(?:order\s*#|order\s*id|order\s*number)[:\s#]*([A-Z0-9-]{6,25})\b/i);
+  const genericOrderMatch = fullText.match(/(?:order\s*#|order\s*id|order\s*number|objednávka\s*č|objednavka\s*c)[:\s#]*([A-Z0-9-]{6,25})\b/i);
 
   if (amazonOrderMatch) {
     orderId = amazonOrderMatch[1];
@@ -182,6 +349,10 @@ export function extractWithRegex(email: ParsedEmail): ExtractedShipment {
     merchant = 'Apple';
   } else if (senderLower.includes('aliexpress') || subjectLower.includes('aliexpress')) {
     merchant = 'AliExpress';
+  } else if (senderLower.includes('alza') || subjectLower.includes('alza') || textLower.includes('alza')) {
+    merchant = 'Alza';
+  } else if (senderLower.includes('czc') || subjectLower.includes('czc') || textLower.includes('czc')) {
+    merchant = 'CZC';
   } else if (senderLower.includes('ebay') || subjectLower.includes('ebay')) {
     merchant = 'eBay';
   } else if (senderLower.includes('bestbuy') || subjectLower.includes('best buy')) {
@@ -194,15 +365,37 @@ export function extractWithRegex(email: ParsedEmail): ExtractedShipment {
     merchant = carrier;
   }
 
-  // 4. Status detection
+  // 4. Status detection (with multilingual Czech support)
   let status: PackageStatus = 'ordered';
-  const textLower = fullText.toLowerCase();
 
-  if (textLower.includes('delivered') || textLower.includes('has arrived') || textLower.includes('package was delivered')) {
+  if (
+    textLower.includes('delivered') ||
+    textLower.includes('has arrived') ||
+    textLower.includes('package was delivered') ||
+    textLower.includes('doručeno') ||
+    textLower.includes('doručena') ||
+    textLower.includes('vyzvednuto') ||
+    textLower.includes('byl vyzvednut') ||
+    textLower.includes('byla vyzvednuta')
+  ) {
     status = 'delivered';
-  } else if (textLower.includes('out for delivery') || textLower.includes('on its way to your door')) {
+  } else if (
+    textLower.includes('out for delivery') ||
+    textLower.includes('on its way to your door') ||
+    textLower.includes('doručujeme') ||
+    textLower.includes('k vyzvednutí') ||
+    textLower.includes('na cestě k vám')
+  ) {
     status = 'out_for_delivery';
-  } else if (textLower.includes('shipped') || textLower.includes('dispatched') || textLower.includes('in transit') || trackingNumber) {
+  } else if (
+    textLower.includes('shipped') ||
+    textLower.includes('dispatched') ||
+    textLower.includes('in transit') ||
+    textLower.includes('odesláno') ||
+    textLower.includes('převzato do přepravy') ||
+    textLower.includes('v přepravě') ||
+    trackingNumber
+  ) {
     status = 'shipped';
   } else {
     status = 'ordered';
@@ -210,12 +403,18 @@ export function extractWithRegex(email: ParsedEmail): ExtractedShipment {
 
   // 5. Item summary heuristic from subject
   let itemSummary: string | null = null;
-  const subjectClean = email.subject.replace(/^(fwd|re|your order of|your amazon\.com order of|order confirmation for|shipment update:?)\s*/i, '').trim();
+  const subjectClean = email.subject
+    .replace(/^(fwd|re|your order of|your amazon\.com order of|order confirmation for|shipment update:?|objednávka:?|potvrzení:?)\s*/i, '')
+    .trim();
   if (subjectClean.length > 3) {
     itemSummary = subjectClean.slice(0, 100);
   }
 
-  const isShipping = Boolean(trackingNumber || orderId || /ship|delivery|tracking|package|order/i.test(fullText));
+  const isShipping = Boolean(
+    trackingNumber ||
+    orderId ||
+    /ship|delivery|tracking|package|order|balík|balicek|zasilka|zásilka|doručení|doprava/i.test(fullText)
+  );
 
   return {
     isShipping,
@@ -227,6 +426,60 @@ export function extractWithRegex(email: ParsedEmail): ExtractedShipment {
     status,
     latestLocation: null,
   };
+}
+
+/**
+ * Generates direct carrier tracking URLs with support for major global and European carriers,
+ * falling back to 17TRACK.
+ */
+export function getCarrierTrackingUrl(
+  carrier?: string | null,
+  trackingNumber?: string | null,
+  orderId?: string | null
+): string | null {
+  const code = (trackingNumber ?? '').trim();
+  if (!code) {
+    if (orderId && carrier?.toLowerCase().includes('amazon')) {
+      return `https://www.amazon.com/your-orders/orders?search=${encodeURIComponent(orderId)}`;
+    }
+    return null;
+  }
+  const c = (carrier ?? '').toLowerCase();
+
+  if (c.includes('ups') || /^1Z[0-9A-Z]{16}$/i.test(code)) {
+    return `https://www.ups.com/track?tracknum=${encodeURIComponent(code)}`;
+  }
+  if (c.includes('usps') || /^(94|92|93)[0-9]{20}$/.test(code)) {
+    return `https://tools.usps.com/go/TrackConfirmAction?tLabels=${encodeURIComponent(code)}`;
+  }
+  if (c.includes('fedex')) {
+    return `https://www.fedex.com/fedextrack/?trknbr=${encodeURIComponent(code)}`;
+  }
+  if (c.includes('dhl')) {
+    return `https://www.dhl.com/en/express/tracking.html?AWB=${encodeURIComponent(code)}`;
+  }
+  if (c.includes('zasilkovna') || c.includes('zásilkovna') || c.includes('packeta') || /^Z[0-9]{9,10}$/i.test(code)) {
+    return `https://tracking.packeta.com/en/?id=${encodeURIComponent(code)}`;
+  }
+  if (c.includes('ppl')) {
+    return `https://www.ppl.cz/vyhledat-zasilku?shipmentId=${encodeURIComponent(code)}`;
+  }
+  if (c.includes('dpd')) {
+    return `https://tracking.dpd.de/status/en_US/parcel/${encodeURIComponent(code)}`;
+  }
+  if (c.includes('gls')) {
+    return `https://gls-group.com/GROUP/en/parcel-tracking?match=${encodeURIComponent(code)}`;
+  }
+  if (
+    c.includes('ceska posta') ||
+    c.includes('česká pošta') ||
+    c.includes('balikovna') ||
+    c.includes('balíkovna') ||
+    /^DR[0-9]{9,10}[A-Z]{1,2}$/i.test(code)
+  ) {
+    return `https://www.postaonline.cz/trackandtrace/-/zasilka/cislo?parcelNumbers=${encodeURIComponent(code)}`;
+  }
+  return `https://t.17track.net/en#nums=${encodeURIComponent(code)}`;
 }
 
 /**

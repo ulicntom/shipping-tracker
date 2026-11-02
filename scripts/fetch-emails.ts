@@ -1,15 +1,15 @@
 import { getValidAccessToken, fetchUnreadShippingEmails } from '../src/gmail.ts';
 import { getDb } from '../src/db.ts';
 
-const clientId = process.env.GOOGLE_CLIENT_ID;
-const clientSecret = process.env.GOOGLE_CLIENT_SECRET;
-
-if (!clientId || !clientSecret) {
-  console.error('\x1b[31mError: GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET must be set in your .env file.\x1b[0m');
-  process.exit(1);
-}
-
 async function main() {
+  const clientId = process.env.GOOGLE_CLIENT_ID;
+  const clientSecret = process.env.GOOGLE_CLIENT_SECRET;
+
+  if (!clientId || !clientSecret) {
+    console.error('\x1b[31mError: GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET must be set in your .env file.\x1b[0m');
+    process.exit(1);
+  }
+
   console.log('Retrieving valid access token from SQLite (refreshing if needed)...');
   const token = await getValidAccessToken(clientId, clientSecret);
   console.log('\x1b[32mActive access token acquired!\x1b[0m');

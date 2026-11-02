@@ -241,3 +241,45 @@ test('reconcilePackage archives previous tracking number into altTrackingNumbers
   assert.ok(handover.altTrackingNumbers?.includes('AP00100104770983'), 'Old tracking number must be preserved in altTrackingNumbers');
   assert.strictEqual(getAllPackages().length, 1);
 });
+
+test('reconcilePackage does not conflate different orders sharing the same thread_id', () => {
+  // Order 1 (Diamond Stone)
+  const order1 = reconcilePackage({
+    threadId: 'digest-thread',
+    messageId: 'msg-digest-1',
+    receivedAtIso: '2026-10-22T08:00:00.000Z',
+    shipment: {
+      isShipping: true,
+      orderId: '3076342289097671',
+      trackingNumber: 'AP00841861653304',
+      carrier: 'Cainiao',
+      merchant: 'AliExpress',
+      itemSummary: 'Diamond Stone No Base Bar',
+      status: 'delivered',
+    },
+  });
+
+  // Order 2 (Baseus Charger) sharing threadId from a digest email
+  const order2 = reconcilePackage({
+    threadId: 'digest-thread',
+    messageId: 'msg-digest-1',
+    receivedAtIso: '2026-10-22T08:00:00.000Z',
+    shipment: {
+      isShipping: true,
+      orderId: '3077416781427671',
+      trackingNumber: 'LR296447985NL',
+      carrier: 'PostNL',
+      merchant: 'AliExpress',
+      itemSummary: 'Baseus 100W Mini Fast Charger',
+      status: 'shipped',
+    },
+  });
+
+  assert.notStrictEqual(order1.id, order2.id, 'Distinct order IDs must create separate package records');
+  const all = getAllPackages();
+  assert.strictEqual(all.length, 2);
+  assert.strictEqual(order1.orderId, '3076342289097671');
+  assert.strictEqual(order1.trackingNumber, 'AP00841861653304');
+  assert.strictEqual(order2.orderId, '3077416781427671');
+  assert.strictEqual(order2.trackingNumber, 'LR296447985NL');
+});

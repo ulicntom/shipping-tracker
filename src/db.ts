@@ -305,9 +305,17 @@ export function reconcilePackage(input: ReconcileInput): PackageRecord {
 
   // 3. Try finding by thread_id
   if (threadId && threadId.trim().length > 0) {
-    matchByThread = db.prepare('SELECT * FROM packages WHERE thread_id = ? LIMIT 1').get(threadId.trim()) as
+    const threadCandidate = db.prepare('SELECT * FROM packages WHERE thread_id = ? LIMIT 1').get(threadId.trim()) as
       | RawPackageRow
       | undefined;
+    if (threadCandidate) {
+      // Do not match by thread if both have order IDs and they conflict
+      const candOrderId = threadCandidate.order_id?.trim().toLowerCase();
+      const inOrderId = shipment.orderId?.trim().toLowerCase();
+      if (!candOrderId || !inOrderId || candOrderId === inOrderId) {
+        matchByThread = threadCandidate;
+      }
+    }
   }
 
   const incomingRank = STATUS_RANKS[shipment.status] ?? 1;
@@ -600,93 +608,6 @@ export function deduplicateExistingPackages(): { merged: number } {
       );
 
       mergedCount++;
-    }
-  }
-
-  // 2. Deduplicate AliExpress packages with overlapping item summaries
-  const aliRows = (db.prepare(`
-    SELECT * FROM packages WHERE LOWER(merchant) = 'aliexpress' ORDER BY id ASC
-  `).all() as unknown as RawPackageRow[]).filter((r) => r.item_summary);
-
-  function itemTokens(summary?: string | null): Set<string> {
-    if (!summary) return new Set();
-    return new Set(
-      summary
-        .toLowerCase()
-        .replace(/[^a-z0-9]/g, ' ')
-        .split(/\s+/)
-        .filter((w) => w.length >= 4 && !['package', 'shipment', 'item', 'order', 'items', 'piece', 'pieces'].includes(w))
-    );
-  }
-
-  for (let i = 0; i < aliRows.length; i++) {
-    for (let j = i + 1; j < aliRows.length; j++) {
-      const r1 = db.prepare('SELECT * FROM packages WHERE id = ?').get(aliRows[i].id) as unknown as RawPackageRow | undefined;
-      const r2 = db.prepare('SELECT * FROM packages WHERE id = ?').get(aliRows[j].id) as unknown as RawPackageRow | undefined;
-      if (!r1 || !r2 || r1.id === r2.id) continue;
-
-      const t1 = itemTokens(r1.item_summary);
-      const t2 = itemTokens(r2.item_summary);
-      if (t1.size === 0 || t2.size === 0) continue;
-
-      let matchCount = 0;
-      for (const w of t1) {
-        if (t2.has(w)) matchCount++;
-      }
-      const overlap = matchCount / Math.min(t1.size, t2.size);
-
-      // Overlap of >= 60% indicates same item order
-      if (overlap >= 0.6) {
-        const target = r1.tracking_number ? r1 : r2;
-        const dup = target.id === r1.id ? r2 : r1;
-
-        const allTracks = new Set<string>([
-          ...parseAltTracking(target.alt_tracking_numbers),
-          ...parseAltTracking(dup.alt_tracking_numbers),
-        ]);
-        if (target.tracking_number) allTracks.add(target.tracking_number);
-        if (dup.tracking_number) allTracks.add(dup.tracking_number);
-
-        const primaryTracking = target.tracking_number || dup.tracking_number;
-        allTracks.delete(primaryTracking || '');
-        const altTrackingJson = formatAltTracking(Array.from(allTracks));
-
-        const summaries = [target.item_summary, dup.item_summary].filter(Boolean) as string[];
-        summaries.sort((a, b) => b.length - a.length);
-        const itemSummary = summaries[0] || null;
-
-        const maxRank = Math.max(target.status_rank, dup.status_rank);
-        const finalStatus = maxRank === target.status_rank ? target.status : dup.status;
-        const carrier = target.carrier || dup.carrier;
-        const orderId = target.order_id || dup.order_id;
-        const location = target.latest_location || dup.latest_location;
-
-        db.prepare('DELETE FROM packages WHERE id = ?').run(dup.id);
-        db.prepare(`
-          UPDATE packages SET
-            order_id = ?,
-            tracking_number = ?,
-            alt_tracking_numbers = ?,
-            carrier = ?,
-            item_summary = ?,
-            status = ?,
-            status_rank = ?,
-            latest_location = ?
-          WHERE id = ?
-        `).run(
-          orderId || null,
-          primaryTracking || null,
-          altTrackingJson || null,
-          carrier || null,
-          itemSummary || null,
-          finalStatus,
-          maxRank,
-          location || null,
-          target.id
-        );
-
-        mergedCount++;
-      }
     }
   }
 

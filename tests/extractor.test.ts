@@ -2,6 +2,8 @@ import { test, afterEach } from 'node:test';
 import assert from 'node:assert';
 import {
   extractWithRegex,
+  extractShipmentsWithRegex,
+  extractShipments,
   extractWithGemini,
   extractShipment,
   extractBatchWithGemini,
@@ -308,4 +310,48 @@ test('extractBatchWithGemini chunks emails, handles retry on 429, and returns ma
   assert.ok(res2);
   assert.strictEqual(res2.isShipping, false);
   assert.strictEqual(res2.shipments.length, 0);
+});
+
+test('extractShipmentsWithRegex splits multi-package digest email into separate shipments', () => {
+  const digestEmail: ParsedEmail = {
+    gmailMessageId: '1a162a48efa2ab06',
+    threadId: 'th-ali-digest',
+    subject: 'Your 2 packages have delivery updates',
+    sender: 'transaction@notice.aliexpress.com',
+    receivedAtIso: '2026-10-22T08:05:13.000Z',
+    cleanBody: `
+Hi Tomas,
+You have 2 packages on their way to you. Click below to stay updated on the delivery progress.
+Track packages
+.
+Package details
+At delivery center
+Diamond Stone No Base Bar...
+400 1500, Diamond
+In global transit
+【Mini Charger】Baseus 100W...
+EU Black 2m Cable, China Mainland
+Prices, deals and availability shown in this email reflect offers at send time.
+[Extracted Link Data]
+[Package #1] Order ID: 3076342289097671 Tracking: AP00841861653304
+[Package #2] Order ID: 3077416781427671 Tracking: LR296447985NL
+    `.trim(),
+  };
+
+  const shipments = extractShipmentsWithRegex(digestEmail);
+  assert.strictEqual(shipments.length, 2);
+
+  // Package 1
+  assert.strictEqual(shipments[0].orderId, '3076342289097671');
+  assert.strictEqual(shipments[0].trackingNumber, 'AP00841861653304');
+  assert.strictEqual(shipments[0].carrier, 'Cainiao');
+  assert.strictEqual(shipments[0].merchant, 'AliExpress');
+  assert.strictEqual(shipments[0].itemSummary, 'Diamond Stone No Base Bar');
+
+  // Package 2
+  assert.strictEqual(shipments[1].orderId, '3077416781427671');
+  assert.strictEqual(shipments[1].trackingNumber, 'LR296447985NL');
+  assert.strictEqual(shipments[1].carrier, 'PostNL');
+  assert.strictEqual(shipments[1].merchant, 'AliExpress');
+  assert.ok(shipments[1].itemSummary?.includes('Baseus 100W'));
 });

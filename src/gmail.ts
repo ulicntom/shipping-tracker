@@ -101,24 +101,45 @@ export function extractMimeBodies(part?: GmailMessagePart): { plain: string[]; h
   return result;
 }
 
+export interface UrlIdentifierPair {
+  orderId?: string;
+  trackingNumber?: string;
+}
+
 /**
  * Extracts order IDs and tracking numbers embedded inside HTML attributes/links (e.g. AliExpress, Arvato/Uniqlo).
  */
-export function extractUrlIdentifiers(html: string): { orderIds: string[]; trackingNumbers: string[] } {
+export function extractUrlIdentifiers(html: string): {
+  orderIds: string[];
+  trackingNumbers: string[];
+  pairs: UrlIdentifierPair[];
+} {
   const orderIds = new Set<string>();
   const trackingNumbers = new Set<string>();
+  const pairs: UrlIdentifierPair[] = [];
 
-  if (!html) return { orderIds: [], trackingNumbers: [] };
+  if (!html) return { orderIds: [], trackingNumbers: [], pairs: [] };
 
-  // 1. Direct query parameter matching in URLs
-  const oIdMatches = html.matchAll(/(?:o_ids|order_id|orderId|trade_order_id|order_number)=([a-zA-Z0-9_-]{5,35})/gi);
-  for (const m of oIdMatches) {
-    if (m[1]) orderIds.add(m[1]);
-  }
+  // 1. Direct paired query parameter matching in URLs (e.g. tradeOrderId=...&trackingNumber=...)
+  const linkMatches = html.matchAll(/href="([^"]+)"/gi);
+  for (const m of linkMatches) {
+    const url = m[1];
+    const oMatch = url.match(/(?:tradeOrderId|o_ids|order_id|orderId|order_number)=([a-zA-Z0-9_-]{5,35})/i);
+    const tMatch = url.match(/(?:trackingNumber|parcelNumbers|piececode|tracking_number|trackingNo|trackNumber)=([a-zA-Z0-9]{6,35})/i);
 
-  const trackMatches = html.matchAll(/(?:parcelNumbers|piececode|tracking_number|trackingNo|trackNumber)=([a-zA-Z0-9]{6,35})/gi);
-  for (const m of trackMatches) {
-    if (m[1]) trackingNumbers.add(m[1]);
+    if (oMatch || tMatch) {
+      const oId = oMatch ? oMatch[1] : undefined;
+      const tNum = tMatch ? tMatch[1] : undefined;
+      if (oId) orderIds.add(oId);
+      if (tNum) trackingNumbers.add(tNum);
+      if (oId || tNum) {
+        // Only add if not already in pairs
+        const exists = pairs.some((p) => p.orderId === oId && p.trackingNumber === tNum);
+        if (!exists) {
+          pairs.push({ orderId: oId, trackingNumber: tNum });
+        }
+      }
+    }
   }
 
   // 2. Base64 tracking redirects (e.g. Arvato / Uniqlo tracking services)
@@ -130,6 +151,14 @@ export function extractUrlIdentifiers(html: string): { orderIds: string[]; track
       if (subOId && subOId[1]) orderIds.add(subOId[1]);
       const subTrack = decoded.match(/(?:tracking|parcelNumbers|piececode)=([a-zA-Z0-9]{6,35})/i);
       if (subTrack && subTrack[1]) trackingNumbers.add(subTrack[1]);
+      if (subOId || subTrack) {
+        const oId = subOId ? subOId[1] : undefined;
+        const tNum = subTrack ? subTrack[1] : undefined;
+        const exists = pairs.some((p) => p.orderId === oId && p.trackingNumber === tNum);
+        if (!exists) {
+          pairs.push({ orderId: oId, trackingNumber: tNum });
+        }
+      }
     } catch {
       // Ignore invalid base64 payloads
     }
@@ -138,6 +167,7 @@ export function extractUrlIdentifiers(html: string): { orderIds: string[]; track
   return {
     orderIds: Array.from(orderIds),
     trackingNumbers: Array.from(trackingNumbers),
+    pairs,
   };
 }
 
@@ -147,7 +177,7 @@ export function extractUrlIdentifiers(html: string): { orderIds: string[]; track
  */
 export function cleanHtml(html: string): string {
   // Extract identifiers from URLs before stripping tags
-  const { orderIds, trackingNumbers } = extractUrlIdentifiers(html);
+  const { orderIds, trackingNumbers, pairs } = extractUrlIdentifiers(html);
 
   // 1. Remove <style>, <script>, <head>, and <svg> blocks
   let text = html.replace(/<(style|script|head|svg)\b[^>]*>[\s\S]*?<\/\1>/gi, '');
@@ -177,12 +207,19 @@ export function cleanHtml(html: string): string {
     .filter((line) => line.length > 0)
     .join('\n');
 
-  // Append extracted link identifiers if found
-  const metaTokens: string[] = [];
-  if (orderIds.length > 0) metaTokens.push(...orderIds.map((o) => `Order ID: ${o}`));
-  if (trackingNumbers.length > 0) metaTokens.push(...trackingNumbers.map((t) => `Tracking: ${t}`));
-
-  if (metaTokens.length > 0) {
+  // Format extracted link identifiers per package
+  if (pairs.length > 1) {
+    const lines = pairs.map((p, idx) => {
+      const parts: string[] = [];
+      if (p.orderId) parts.push(`Order ID: ${p.orderId}`);
+      if (p.trackingNumber) parts.push(`Tracking: ${p.trackingNumber}`);
+      return `[Package #${idx + 1}] ${parts.join(' ')}`;
+    });
+    text += `\n[Extracted Link Data]\n${lines.join('\n')}`;
+  } else if (orderIds.length > 0 || trackingNumbers.length > 0) {
+    const metaTokens: string[] = [];
+    if (orderIds.length > 0) metaTokens.push(...orderIds.map((o) => `Order ID: ${o}`));
+    if (trackingNumbers.length > 0) metaTokens.push(...trackingNumbers.map((t) => `Tracking: ${t}`));
     text += `\n[Extracted Link Data] ${metaTokens.join(' ')}`;
   }
 

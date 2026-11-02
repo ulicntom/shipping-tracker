@@ -467,13 +467,24 @@ export function extractWithRegex(email: ParsedEmail): ExtractedShipment {
     status = 'ordered';
   }
 
-  // 5. Item summary heuristic from subject
+  // 5. Item summary heuristic (prioritize explicit body item details over generic subjects)
   let itemSummary: string | null = null;
-  const subjectClean = email.subject
-    .replace(/^(fwd|re|your order of|your amazon\.com order of|order confirmation for|shipment update:?|objednávka:?|potvrzení:?)\s*/i, '')
-    .trim();
-  if (subjectClean.length > 3) {
-    itemSummary = subjectClean.slice(0, 100);
+  const aliItemMatch = fullText.match(/Package details(?:\s*[\.\n\r]+)+([^\n\r]{4,100})/i);
+  if (aliItemMatch) {
+    const rawItem = aliItemMatch[1].trim().replace(/\.{2,}$/, '').replace(/^【[^】]+】/, '').trim();
+    if (rawItem.length > 2) {
+      itemSummary = rawItem;
+    }
+  }
+
+  if (!itemSummary) {
+    const subjectClean = email.subject
+      .replace(/^(fwd|re|your order of|your amazon\.com order of|order confirmation for|shipment update:?|objednávka:?|potvrzení:?)\s*/i, '')
+      .replace(/^(package\s+[a-z0-9]+\s+(?:has an update|has cleared customs|is in your country|is ready to ship|left the departure region):?)\s*/i, '')
+      .trim();
+    if (subjectClean.length > 3 && !/^\d+\s*packages/i.test(subjectClean)) {
+      itemSummary = subjectClean.slice(0, 100);
+    }
   }
 
   // Exclude food delivery and digital invoices unless an explicit parcel tracking number is found
@@ -550,6 +561,9 @@ export function getCarrierTrackingUrl(
   if (c.includes('gls')) {
     return `https://gls-group.com/GROUP/en/parcel-tracking?match=${encodeURIComponent(code)}`;
   }
+  if (c.includes('postnl') || /^[A-Z]{2}[0-9]{9}NL$/i.test(code)) {
+    return `https://postnl.post/tracktrace/?postalCode=&parcelHandedOver=true&id=${encodeURIComponent(code)}`;
+  }
   if (
     c.includes('ceska posta') ||
     c.includes('česká pošta') ||
@@ -563,8 +577,112 @@ export function getCarrierTrackingUrl(
 }
 
 /**
- * Unified extractor: uses Gemini Flash when GEMINI_API_KEY is available,
- * with seamless fallback to deterministic regex.
+ * Extracts multiple shipments from an email if it contains distinct packages
+ * (e.g. multi-package digest emails with multiple tracking numbers or order IDs).
+ */
+export function extractShipmentsWithRegex(email: ParsedEmail): ExtractedShipment[] {
+  // Check if email has multiple [Package #N] markers in [Extracted Link Data]
+  const packageLinkMatches = Array.from(
+    email.cleanBody.matchAll(/\[Package #(\d+)\]\s*(?:Order ID:\s*([a-zA-Z0-9_-]+))?\s*(?:Tracking:\s*([a-zA-Z0-9_-]+))?/gi)
+  );
+
+  if (packageLinkMatches.length > 1) {
+    const results: ExtractedShipment[] = [];
+
+    // Check for AliExpress multi-item section
+    // e.g. "Package details\n<status_1>\n<item_1>\n...\n<status_2>\n<item_2>"
+    const aliDetailsMatch = email.cleanBody.match(/Package details([\s\S]+?)(?:Prices, deals|Download to get|$)/i);
+    const itemSnippets: string[] = [];
+    if (aliDetailsMatch) {
+      const lines = aliDetailsMatch[1]
+        .split('\n')
+        .map((l) => l.trim())
+        .filter((l) => l.length > 0 && l !== '.');
+      const statusPhrases = [
+        'at delivery center',
+        'in global transit',
+        'collected by carrier',
+        'collected by the carrier',
+        'leaving departure country/region',
+        'arrived at departure facility',
+        'in your country/region',
+        'customs clearance complete',
+      ];
+      for (const line of lines) {
+        const lower = line.toLowerCase();
+        if (
+          !statusPhrases.some((sp) => lower.includes(sp)) &&
+          !/^\d+[\s,]+[A-Za-z0-9]/.test(line) &&
+          line.length >= 4
+        ) {
+          itemSnippets.push(line.replace(/\.{2,}$/, '').replace(/^【[^】]+】/, '').trim());
+        }
+      }
+    }
+
+    for (let i = 0; i < packageLinkMatches.length; i++) {
+      const match = packageLinkMatches[i];
+      const orderId = match[2] || null;
+      const tracking = match[3] || null;
+      const itemTitle = itemSnippets[i] || null;
+
+      const base = extractWithRegex(email);
+
+      let carrier = base.carrier;
+      if (tracking) {
+        if (/^[A-Z]{2}[0-9]{9}NL$/i.test(tracking)) {
+          carrier = 'PostNL';
+        } else if (/^AP[0-9]{12,16}$/i.test(tracking) || /^LP[0-9]{12,16}$/i.test(tracking)) {
+          carrier = 'Cainiao';
+        } else if (/^DR[0-9]{9,10}[A-Z]{1,2}$/i.test(tracking)) {
+          carrier = 'Česká pošta';
+        }
+      }
+
+      results.push({
+        isShipping: true,
+        orderId,
+        trackingNumber: tracking,
+        carrier,
+        merchant: base.merchant || (/aliexpress/i.test(email.sender + email.cleanBody) ? 'AliExpress' : null),
+        itemSummary: itemTitle || base.itemSummary,
+        status: base.status,
+        latestLocation: base.latestLocation,
+      });
+    }
+
+    return results;
+  }
+
+  // Single shipment fallback
+  return [extractWithRegex(email)];
+}
+
+/**
+ * Extracts all shipments from an email (handles both single-package and multi-package digest emails).
+ */
+export async function extractShipments(email: ParsedEmail): Promise<ExtractedShipment[]> {
+  const apiKey = process.env.GEMINI_API_KEY;
+
+  if (apiKey && apiKey.trim().length > 0) {
+    try {
+      const batchRes = await extractBatchWithGemini([email], apiKey.trim());
+      const res = batchRes.get(email.gmailMessageId);
+      if (res && res.shipments.length > 0) {
+        return res.shipments;
+      }
+    } catch (err) {
+      console.warn(
+        `\x1b[33m[WARN] Gemini extraction failed for ${email.gmailMessageId}, falling back to Regex: ${err instanceof Error ? err.message : String(err)}\x1b[0m`
+      );
+    }
+  }
+
+  return extractShipmentsWithRegex(email);
+}
+
+/**
+ * Unified single-shipment extractor (preserves backwards compatibility).
  */
 export async function extractShipment(email: ParsedEmail): Promise<ExtractedShipment> {
   const apiKey = process.env.GEMINI_API_KEY;

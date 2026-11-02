@@ -8,7 +8,7 @@ import {
   setPackageStatus,
 } from './db.ts';
 import { getValidAccessToken, fetchUnreadShippingEmails } from './gmail.ts';
-import { extractShipment, getCarrierTrackingUrl } from './extractor.ts';
+import { extractShipment, extractShipments, getCarrierTrackingUrl } from './extractor.ts';
 import { syncCarrierStatuses } from './carrier.ts';
 import type { PackageRecord, PackageStatus } from './types.ts';
 
@@ -45,20 +45,22 @@ export async function syncPipeline(): Promise<{
 
     for (const email of emails) {
       try {
-        const shipment = await extractShipment(email);
+        const shipments = await extractShipments(email);
 
-        if (shipment.isShipping) {
-          reconcilePackage({
-            threadId: email.threadId,
-            messageId: email.gmailMessageId,
-            shipment,
-            receivedAtIso: email.receivedAtIso,
-          });
-          markEmailProcessed(email.gmailMessageId, email.receivedAtIso, true);
-          reconciledCount++;
-        } else {
-          markEmailProcessed(email.gmailMessageId, email.receivedAtIso, false);
+        let anyShipping = false;
+        for (const shipment of shipments) {
+          if (shipment.isShipping) {
+            reconcilePackage({
+              threadId: email.threadId,
+              messageId: email.gmailMessageId,
+              shipment,
+              receivedAtIso: email.receivedAtIso,
+            });
+            anyShipping = true;
+            reconciledCount++;
+          }
         }
+        markEmailProcessed(email.gmailMessageId, email.receivedAtIso, anyShipping);
       } catch (err) {
         console.error(`[SYNC] Failed to process email ${email.gmailMessageId}:`, err);
       }

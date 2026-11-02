@@ -1,6 +1,6 @@
 import { getValidAccessToken, fetchUnreadShippingEmails } from '../src/gmail.ts';
 import { extractShipment, getCarrierTrackingUrl } from '../src/extractor.ts';
-import { getDb, getTokens } from '../src/db.ts';
+import { getDb, getTokens, initDb } from '../src/db.ts';
 import type { ParsedEmail } from '../src/types.ts';
 
 // 30 days of realistic test emails spanning the last month for simulation or fallback
@@ -93,6 +93,7 @@ function generateMonthMockEmails(): ParsedEmail[] {
 }
 
 async function main() {
+  initDb();
   const isMockFlag = process.argv.includes('--mock');
   const days = Number(process.argv.find((a) => !a.startsWith('--') && !isNaN(Number(a)))) || 30;
   const oneMonthAgo = Math.floor(Date.now() / 1000) - days * 24 * 60 * 60;
@@ -106,14 +107,20 @@ async function main() {
 
   const clientId = process.env.GOOGLE_CLIENT_ID;
   const clientSecret = process.env.GOOGLE_CLIENT_SECRET;
-  const tokens = getTokens();
+  let tokens = null;
+  try {
+    tokens = getTokens();
+  } catch (err) {
+    console.warn('\x1b[33mWarning checking stored tokens:\x1b[0m', err instanceof Error ? err.message : String(err));
+  }
 
   if (!isMockFlag && clientId && clientSecret && tokens) {
     try {
       console.log('Retrieving valid Gmail OAuth token (refreshing automatically if needed)...');
       const token = await getValidAccessToken(clientId, clientSecret);
       console.log(`Querying live Gmail inbox for shipping emails since ${new Date(oneMonthAgo * 1000).toISOString()}...`);
-      emails = await fetchUnreadShippingEmails(token, oneMonthAgo);
+      const czShippingQuery = `after:${oneMonthAgo} (shipped OR tracking OR dispatched OR parcel OR delivery OR zásilka OR zasilka OR balík OR balik OR odesláno OR odeslano OR doručení OR doruceni OR přepravě OR preprave)`;
+      emails = await fetchUnreadShippingEmails(token, oneMonthAgo, { query: czShippingQuery });
       isLive = true;
       console.log(`\x1b[32mSuccessfully fetched ${emails.length} live email(s) from Gmail!\x1b[0m\n`);
     } catch (err) {
@@ -135,11 +142,21 @@ async function main() {
   console.log('--------------------------------------------------------------------------------');
 
   let extractedCount = 0;
+  const uniqueTracking = new Map<string, { carrier: string | null; merchant: string | null; status: string; url: string | null }>();
 
   for (let i = 0; i < emails.length; i++) {
     const email = emails[i];
     const shipment = await extractShipment(email);
     const trackingUrl = getCarrierTrackingUrl(shipment.carrier, shipment.trackingNumber, shipment.orderId);
+
+    if (shipment.trackingNumber) {
+      uniqueTracking.set(shipment.trackingNumber, {
+        carrier: shipment.carrier ?? null,
+        merchant: shipment.merchant ?? null,
+        status: shipment.status,
+        url: trackingUrl,
+      });
+    }
 
     const emailDate = new Date(email.receivedAtIso).toLocaleDateString('en-US', {
       month: 'short',
@@ -175,6 +192,13 @@ async function main() {
 
   console.log('\n================================================================================');
   console.log(`\x1b[1m\x1b[32mExtraction Summary:\x1b[0m ${extractedCount} of ${emails.length} emails contained parcel tracking data.`);
+  console.log(`\x1b[1m\x1b[32mUnique Parcels Extracted (${uniqueTracking.size}):\x1b[0m`);
+  for (const [code, info] of uniqueTracking.entries()) {
+    console.log(`  • \x1b[1m\x1b[36m${code}\x1b[0m (${info.carrier ?? 'Unknown Carrier'}) - ${info.merchant ?? 'Merchant'} [${info.status}]`);
+    if (info.url) {
+      console.log(`    \x1b[4m${info.url}\x1b[0m`);
+    }
+  }
   console.log('================================================================================\n');
 
   const db = getDb();

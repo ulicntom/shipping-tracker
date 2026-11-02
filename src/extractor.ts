@@ -283,39 +283,64 @@ export function extractWithRegex(email: ParsedEmail): ExtractedShipment {
   let carrier: string | null = null;
 
   const upsMatch = fullText.match(/\b(1Z[0-9A-Z]{16})\b/i);
-  const uspsMatch = fullText.match(/\b(94[0-9]{20}|92[0-9]{20}|93[0-9]{20}|[A-Z]{2}[0-9]{9}US)\b/i);
-  const fedexMatch = fullText.match(/\b([0-9]{12}|[0-9]{15}|[0-9]{20})\b/);
+  const yunMatch = fullText.match(/\b(YT[0-9]{16})\b/i);
+  const cainiaoMatch = fullText.match(/\b([A-Z]{2}[0-9]{14})\b/i);
   const amazonTbaMatch = fullText.match(/\b(TBA[0-9]{12})\b/i);
-  const dhlMatch = fullText.match(/\b([0-9]{10})\b/);
-
-  // European / Czech carriers
   const packetaMatch = fullText.match(/\b(Z[0-9]{9,10})\b/i);
   const ceskaPostaMatch = fullText.match(/\b(DR[0-9]{9,10}[A-Z]{1,2}|NP[0-9]{9,10}[A-Z]{1,2}|RR[0-9]{9}[A-Z]{2}|BA[0-9]{10}[A-Z]{1,2})\b/i);
+  const upuS10Match = fullText.match(/\b([A-Z]{2}[0-9]{9}[A-Z]{2})\b/);
+  const subjectPkgMatch = email.subject.match(/(?:Package|zásilka|zásilku|balík)\s+([A-Z0-9]{8,25})/i);
+  const urlParamMatch = fullText.match(/[?&](?:piececode|parcelNumbers?|shipmentId|tracknum|trackNumber|nums|waybill)=([A-Z0-9]{8,30})/i);
+  const kwTrackMatch = fullText.match(/(?:tracking\s*(?:number)?|sledovací\s*číslo|číslo\s*zásilky|číslo\s*balíku|waybill\s*#?)[:\s#]+([A-Z0-9]{8,30})/i);
+  const uspsMatch = fullText.match(/\b(94[0-9]{20}|92[0-9]{20}|93[0-9]{20}|[A-Z]{2}[0-9]{9}US)\b/i);
+  const fedexMatch = fullText.match(/\b([0-9]{12}|[0-9]{15}|[0-9]{20})\b/);
   const pplMatch = fullText.match(/\b([0-9]{11})\b/);
   const dpdMatch = fullText.match(/\b([0-9]{14})\b/);
   const glsMatch = fullText.match(/\b([0-9]{11,12})\b/);
+  const dhlMatch = fullText.match(/\b([0-9]{10})\b/);
 
   if (upsMatch) {
     trackingNumber = upsMatch[1];
     carrier = 'UPS';
+  } else if (yunMatch) {
+    trackingNumber = yunMatch[1];
+    carrier = 'YunExpress';
   } else if (amazonTbaMatch) {
     trackingNumber = amazonTbaMatch[1];
     carrier = 'Amazon Logistics';
   } else if (packetaMatch || ((textLower.includes('packeta') || textLower.includes('zasilkovna') || textLower.includes('zásilkovna')) && fullText.match(/\b([0-9]{10})\b/))) {
     trackingNumber = packetaMatch ? packetaMatch[1] : fullText.match(/\b([0-9]{10})\b/)![1];
     carrier = 'Packeta';
+  } else if (subjectPkgMatch && /^[A-Z0-9]{8,25}$/i.test(subjectPkgMatch[1])) {
+    trackingNumber = subjectPkgMatch[1];
+    if (trackingNumber.startsWith('DR') || trackingNumber.startsWith('NP')) {
+      carrier = textLower.includes('balíkovna') || textLower.includes('balikovna') ? 'Balíkovna' : 'Česká pošta';
+    } else if (trackingNumber.endsWith('DE')) {
+      carrier = 'DHL Paket / Česká pošta';
+    } else if (trackingNumber.endsWith('NL')) {
+      carrier = 'PostNL';
+    } else if (email.sender.toLowerCase().includes('aliexpress')) {
+      carrier = 'AliExpress Shipping';
+    } else {
+      carrier = 'Postal';
+    }
   } else if (ceskaPostaMatch) {
     trackingNumber = ceskaPostaMatch[1];
     carrier = textLower.includes('balíkovna') || textLower.includes('balikovna') ? 'Balíkovna' : 'Česká pošta';
-  } else if (pplMatch && (textLower.includes('ppl') || textLower.includes('ppl.cz'))) {
-    trackingNumber = pplMatch[1];
-    carrier = 'PPL';
-  } else if (dpdMatch && textLower.includes('dpd')) {
-    trackingNumber = dpdMatch[1];
-    carrier = 'DPD';
-  } else if (glsMatch && textLower.includes('gls')) {
-    trackingNumber = glsMatch[1];
-    carrier = 'GLS';
+  } else if (cainiaoMatch && (textLower.includes('cainiao') || textLower.includes('aliexpress') || textLower.includes('ship'))) {
+    trackingNumber = cainiaoMatch[1];
+    carrier = 'Cainiao';
+  } else if (upuS10Match) {
+    trackingNumber = upuS10Match[1];
+    if (trackingNumber.endsWith('DE')) {
+      carrier = textLower.includes('česká pošta') || textLower.includes('ceskaposta') ? 'Česká pošta' : 'DHL Paket';
+    } else if (trackingNumber.endsWith('NL')) {
+      carrier = 'PostNL';
+    } else if (trackingNumber.endsWith('CZ')) {
+      carrier = 'Česká pošta';
+    } else {
+      carrier = 'Česká pošta';
+    }
   } else if (uspsMatch) {
     trackingNumber = uspsMatch[1];
     carrier = 'USPS';
@@ -325,17 +350,35 @@ export function extractWithRegex(email: ParsedEmail): ExtractedShipment {
   } else if (dhlMatch && textLower.includes('dhl')) {
     trackingNumber = dhlMatch[1];
     carrier = 'DHL Express';
+  } else if (pplMatch && (textLower.includes('ppl') || textLower.includes('ppl.cz'))) {
+    trackingNumber = pplMatch[1];
+    carrier = 'PPL';
+  } else if (dpdMatch && textLower.includes('dpd')) {
+    trackingNumber = dpdMatch[1];
+    carrier = 'DPD';
+  } else if (glsMatch && textLower.includes('gls')) {
+    trackingNumber = glsMatch[1];
+    carrier = 'GLS';
+  } else if (urlParamMatch && urlParamMatch[1].length >= 9) {
+    trackingNumber = urlParamMatch[1];
+    carrier = textLower.includes('dhl') ? 'DHL' : textLower.includes('posta') ? 'Česká pošta' : 'Carrier';
+  } else if (kwTrackMatch && kwTrackMatch[1].length >= 8) {
+    trackingNumber = kwTrackMatch[1];
+    carrier = textLower.includes('yun') ? 'YunExpress' : textLower.includes('usps') ? 'USPS' : 'Carrier';
   }
 
   // 2. Order ID
   let orderId: string | null = null;
   const amazonOrderMatch = fullText.match(/\b([0-9]{3}-[0-9]{7}-[0-9]{7})\b/);
-  const genericOrderMatch = fullText.match(/(?:order\s*#|order\s*id|order\s*number|objednávka\s*č|objednavka\s*c)[:\s#]*([A-Z0-9-]{6,25})\b/i);
+  const genericOrderMatch = fullText.match(/(?:order\s*#?|objednávka\s*č?|objednavka\s*c?|order\s*number)[:\s#]*([A-Z0-9#-]{5,35})\b/i);
+  const aliOrderMatch = fullText.match(/(?:order\s*|objednávka\s*)([0-9]{15,18})/i);
 
   if (amazonOrderMatch) {
     orderId = amazonOrderMatch[1];
+  } else if (aliOrderMatch) {
+    orderId = aliOrderMatch[1];
   } else if (genericOrderMatch) {
-    orderId = genericOrderMatch[1];
+    orderId = genericOrderMatch[1].replace(/^#/, '');
   }
 
   // 3. Merchant detection
@@ -345,6 +388,10 @@ export function extractWithRegex(email: ParsedEmail): ExtractedShipment {
 
   if (senderLower.includes('amazon') || subjectLower.includes('amazon')) {
     merchant = 'Amazon';
+  } else if (senderLower.includes('uniqlo') || subjectLower.includes('uniqlo')) {
+    merchant = 'UNIQLO';
+  } else if (senderLower.includes('mchose') || subjectLower.includes('mchose')) {
+    merchant = 'MCHOSE';
   } else if (senderLower.includes('apple') || subjectLower.includes('apple')) {
     merchant = 'Apple';
   } else if (senderLower.includes('aliexpress') || subjectLower.includes('aliexpress')) {
@@ -454,6 +501,12 @@ export function getCarrierTrackingUrl(
   }
   const c = (carrier ?? '').toLowerCase();
 
+  if (c.includes('yun') || /^YT[0-9]{16}$/i.test(code)) {
+    return `https://www.yuntrack.com/parcelTracking?id=${encodeURIComponent(code)}`;
+  }
+  if (c.includes('cainiao') || /^[A-Z]{2}[0-9]{14}$/i.test(code)) {
+    return `https://global.cainiao.com/new_detail.html?mailNoList=${encodeURIComponent(code)}`;
+  }
   if (c.includes('ups') || /^1Z[0-9A-Z]{16}$/i.test(code)) {
     return `https://www.ups.com/track?tracknum=${encodeURIComponent(code)}`;
   }

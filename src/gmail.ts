@@ -145,9 +145,10 @@ export function cleanHtml(html: string): string {
 export async function fetchUnreadShippingEmails(
   accessToken: string,
   afterEpochSeconds: number,
-  options?: { autoMark?: boolean }
+  options?: { autoMark?: boolean; query?: string }
 ): Promise<ParsedEmail[]> {
-  const query = `after:${afterEpochSeconds} (shipped OR tracking OR dispatched OR parcel OR delivery)`;
+  const defaultQuery = `after:${afterEpochSeconds} (shipped OR tracking OR dispatched OR parcel OR delivery)`;
+  const query = options?.query ?? defaultQuery;
   const listUrl = new URL('https://gmail.googleapis.com/gmail/v1/users/me/messages');
   listUrl.searchParams.set('q', query);
 

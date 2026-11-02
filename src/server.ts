@@ -26,7 +26,8 @@ export async function syncPipeline(): Promise<{ ingested: number; reconciled: nu
   try {
     const token = await getValidAccessToken(clientId, clientSecret);
     const thirtyDaysAgo = Math.floor(Date.now() / 1000) - 30 * 24 * 60 * 60;
-    const emails = await fetchUnreadShippingEmails(token, thirtyDaysAgo);
+    const czShippingQuery = `after:${thirtyDaysAgo} (shipped OR tracking OR dispatched OR parcel OR delivery OR zásilka OR zasilka OR balík OR balik OR odesláno OR odeslano OR doručení OR doruceni OR přepravě OR preprave)`;
+    const emails = await fetchUnreadShippingEmails(token, thirtyDaysAgo, { query: czShippingQuery });
 
     console.log(`[SYNC] Found ${emails.length} new unprocessed shipping emails.`);
     let reconciledCount = 0;

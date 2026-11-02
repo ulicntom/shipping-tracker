@@ -1,14 +1,34 @@
+import crypto from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { CarrierWebhookUpdate, PackageStatus, TrackingCheckpoint } from './types.ts';
 import { getActiveTrackedPackages, updatePackageFromCarrier } from './db.ts';
 
-export interface TrackingResult {
-  trackingNumber: string;
-  status: PackageStatus;
-  lastEventText?: string;
-  latestLocation?: string;
-  carrier?: string;
-  updatedAtIso?: string;
+const PUBLIC_KEY_PEM = `-----BEGIN PUBLIC KEY-----
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA0Y5iQN3VNofXPtZXYZe9
+75ojD+Gb+yPBrlrKj2t4XvYHE+pYmFzGPTvDmB3t1OfHujdgBVc3VJBSFsHezm4kz
+4iqIChHLKeFvuux+i/Uq+zo1QdC72qteUMHF925qPLe3xU/QJj6BFR9mA4VrUwXt8
+eWI58ozizBH31PclxiPNT+yYYXRUV3QJvbZ+FJGL3gYUu1k44WILQzDZfBJMRf+My
+LHZew6+XtYB8E2+PXc/R7TtLPcMDsPvARrAJMhu5b+yfwJM1zOFChAz3U1w0Zkj1y
+VJQaa/aktmfd0KyFkU2M0xNpPIIcQkywUGCMZEmJkEIyyV/I+H/NvQ+qqU5llwIDAQAB
+-----END PUBLIC KEY-----`;
+
+let cachedCookies: string[] | null = null;
+let lastLoginTimeMs = 0;
+const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
+
+export function reset17TrackBuyerSession(): void {
+  cachedCookies = null;
+  lastLoginTimeMs = 0;
+}
+
+export function rsaEncryptPassword(password: string): string {
+  return crypto.publicEncrypt(
+    {
+      key: PUBLIC_KEY_PEM,
+      padding: crypto.constants.RSA_PKCS1_PADDING,
+    },
+    Buffer.from(password, 'utf-8')
+  ).toString('base64');
 }
 
 export function map17TrackStatus(tag: unknown): PackageStatus {
@@ -75,217 +95,253 @@ export function extract17TrackUpdate(entry: any): CarrierWebhookUpdate | null {
   };
 }
 
-/**
- * Direct zero-config tracker for Česká pošta (Czech Post) and European international postal handovers.
- * Handles:
- * - Domestic Czech codes: DR..., RR..., BA..., NP..., VL...
- * - International UPU S10 codes ending in DE, CZ, NL, FR, GB, PL, CN, etc.
- */
-export async function fetchCeskaPostaTracking(trackingNumber: string): Promise<TrackingResult | null> {
-  const code = trackingNumber.trim();
-  if (!code) return null;
+export async function login17TrackBuyer(email: string, pass: string): Promise<string[]> {
+  const encPassword = rsaEncryptPassword(pass);
+  const res = await fetch('https://user.17track.net/user-api/v1/sign-in-by-password', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+    },
+    body: JSON.stringify({ account: email, password: encPassword }),
+    signal: AbortSignal.timeout(10_000),
+  });
 
-  try {
-    const url = `https://www.postaonline.cz/trackandtrace/-/zasilka/cislo?parcelNumbers=${encodeURIComponent(code)}`;
-    const response = await fetch(url, {
-      headers: {
-        'User-Agent':
-          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
-        Accept: 'text/html,application/xhtml+xml',
-      },
-      signal: AbortSignal.timeout(10_000),
-    });
+  if (!res.ok) {
+    throw new Error(`17TRACK sign-in HTTP error ${res.status}`);
+  }
 
-    if (!response.ok) return null;
+  const data = (await res.json()) as { code: number; hint?: string };
+  if (data.code !== 0 && data.code !== 200) {
+    throw new Error(`17TRACK sign-in failed (code: ${data.code}, hint: ${data.hint ?? 'invalid credentials'})`);
+  }
 
-    const html = await response.text();
-    const trMatches = [...html.matchAll(/<tr[^>]*>([\s\S]*?)<\/tr>/g)];
+  const setCookies = res.headers.getSetCookie?.() ?? [];
+  if (setCookies.length === 0) {
+    const raw = res.headers.get('set-cookie');
+    if (raw) setCookies.push(raw);
+  }
 
-    const events: string[] = [];
-    for (const m of trMatches) {
-      const text = m[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
-      // Skip header rows
-      if (text && !text.includes('Číslo zásilky') && !text.includes('PSČ') && !text.includes('Místo vzniku')) {
-        events.push(text);
+  cachedCookies = setCookies;
+  lastLoginTimeMs = Date.now();
+  return setCookies;
+}
+
+export async function call17TrackBuyerOrderApi(
+  method: string,
+  param: Record<string, unknown>,
+  cookies: string[]
+): Promise<{ Code: number; Message?: string; Json?: any }> {
+  const cookieHeader = cookies.map((c) => c.split(';')[0]).join('; ');
+  const res = await fetch('https://buyer.17track.net/orderapi/call', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+      Cookie: cookieHeader,
+    },
+    body: JSON.stringify({
+      version: '1.0',
+      method,
+      param,
+      sourcetype: 0,
+    }),
+    signal: AbortSignal.timeout(10_000),
+  });
+
+  if (!res.ok) {
+    throw new Error(`17TRACK OrderApi ${method} failed with HTTP ${res.status}`);
+  }
+
+  return res.json() as Promise<{ Code: number; Message?: string; Json?: any }>;
+}
+
+export async function sync17TrackBuyer(
+  trackingNumbers: string[],
+  email: string,
+  pass: string
+): Promise<CarrierWebhookUpdate[]> {
+  if (trackingNumbers.length === 0) return [];
+
+  if (!cachedCookies || Date.now() - lastLoginTimeMs > SESSION_TTL_MS) {
+    await login17TrackBuyer(email, pass);
+  }
+  const cookies = cachedCookies!;
+
+  // 1. Fetch current active packages in 17TRACK account
+  const listRes = await call17TrackBuyerOrderApi(
+    'GetTrackInfoList',
+    { IsArchived: false, Page: 1, PerPage: 50 },
+    cookies
+  );
+
+  const items: any[] = typeof listRes.Json === 'string' ? JSON.parse(listRes.Json) : listRes.Json ?? [];
+  const existingMap = new Map<string, any>();
+  for (const item of items) {
+    const code = String(item.FTrackNo || item.trackNo || item.number || '').trim();
+    if (code) existingMap.set(code, item);
+  }
+
+  // 2. Register any untracked packages
+  for (const num of trackingNumbers) {
+    if (!existingMap.has(num)) {
+      try {
+        await call17TrackBuyerOrderApi('AddTrackNo', { TrackNo: num }, cookies);
+        console.log(`[17TRACK] Added package ${num} to tracking list`);
+      } catch (err) {
+        console.warn(`[17TRACK] Could not add ${num}:`, err instanceof Error ? err.message : String(err));
+      }
+    }
+  }
+
+  // 3. Convert entries to CarrierWebhookUpdate
+  const updates: CarrierWebhookUpdate[] = [];
+  for (const [code, item] of existingMap.entries()) {
+    let lastEventText: string | undefined;
+    let latestLocation: string | undefined;
+    let lastEventTimeIso: string | undefined;
+    const checkpoints: TrackingCheckpoint[] = [];
+
+    if (item.FLastEvent) {
+      try {
+        const ev = typeof item.FLastEvent === 'string' ? JSON.parse(item.FLastEvent) : item.FLastEvent;
+        lastEventText = ev.z ? String(ev.z).trim() : undefined;
+        latestLocation = [ev.c, ev.d].filter(Boolean).join(', ') || undefined;
+        if (ev.a) {
+          lastEventTimeIso = new Date(ev.a).toISOString();
+        }
+        if (lastEventText) {
+          checkpoints.push({
+            timeIso: lastEventTimeIso || new Date().toISOString(),
+            description: lastEventText,
+            location: latestLocation,
+          });
+        }
+      } catch {
+        // Ignore json parse error
       }
     }
 
-    if (events.length === 0) return null;
-
-    const latestEvent = events[0];
-    const eventLower = latestEvent.toLowerCase();
-
-    let status: PackageStatus = 'shipped';
-    if (
-      eventLower.includes('dodání zásilky') ||
-      eventLower.includes('doručeno') ||
-      eventLower.includes('vyzvednuto') ||
-      eventLower.includes('byl doručen')
-    ) {
-      status = 'delivered';
-    } else if (
-      eventLower.includes('doručování zásilky') ||
-      eventLower.includes('příprava zásilky k doručení') ||
-      eventLower.includes('uložení zásilky') ||
-      eventLower.includes('k vyzvednutí')
-    ) {
-      status = 'out_for_delivery';
-    } else if (eventLower.includes('v přepravě') || eventLower.includes('údaje') || eventLower.includes('převzato')) {
-      status = 'shipped';
+    if (Array.isArray(item.FCheckpoints)) {
+      for (const cp of item.FCheckpoints.slice(0, 6)) {
+        const desc = String(cp.z || cp.description || '').trim();
+        if (desc) {
+          checkpoints.push({
+            timeIso: cp.a ? new Date(cp.a).toISOString() : String(cp.timeIso || ''),
+            description: desc,
+            location: [cp.c, cp.d].filter(Boolean).join(', ') || undefined,
+          });
+        }
+      }
     }
 
-    // Try extracting location from event (e.g. "19007 Depo Praha 703" or "Praha 21")
-    let location: string | undefined;
-    const locMatch = latestEvent.match(/([0-9]{5}\s+[A-Za-z0-9\s-]+)$/);
-    if (locMatch) {
-      location = locMatch[1].trim();
-    }
-
-    return {
+    const status = map17TrackStatus(item.FPackageState ?? item.state);
+    const update: CarrierWebhookUpdate = {
       trackingNumber: code,
+      carrier: item.FFirstCarrierName || item.carrier || undefined,
       status,
-      lastEventText: latestEvent,
-      latestLocation: location,
-      carrier: 'Česká pošta',
-      updatedAtIso: new Date().toISOString(),
+      lastEventText,
+      latestLocation,
+      lastEventTimeIso,
+      eventsJson: checkpoints.length > 0 ? JSON.stringify(checkpoints) : undefined,
+      updatedAtIso: lastEventTimeIso || new Date().toISOString(),
     };
-  } catch (err) {
-    console.warn(`[CARRIER] Failed to check Czech Post tracking for ${code}:`, err instanceof Error ? err.message : String(err));
-    return null;
+    updates.push(update);
+
+    // 4. Auto-archive delivered packages to keep slots under 40
+    if (status === 'delivered') {
+      try {
+        await call17TrackBuyerOrderApi('SetTrackArchived', { TrackNo: code, IsArchived: true }, cookies);
+      } catch {
+        // Non-critical
+      }
+    }
   }
+
+  return updates;
 }
 
 /**
- * 17TRACK v2.2 global multi-carrier tracking API integration.
- * Supported when SEVENTEENTRACK_KEY (or TRACK17_KEY) is configured.
+ * Fallback Developer API method (when SEVENTEENTRACK_KEY is provided)
  */
 export async function fetch17TrackStatus(
   trackingNumbers: string[],
   apiKey: string
 ): Promise<CarrierWebhookUpdate[]> {
   if (!apiKey || trackingNumbers.length === 0) return [];
-
   const results: CarrierWebhookUpdate[] = [];
   const cleanNumbers = trackingNumbers.map((n) => n.trim()).filter(Boolean);
 
   try {
-    // 1. Register packages with 17TRACK (idempotent; ignores already registered)
     const regRes = await fetch('https://api.17track.net/track/v2.2/register', {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        '17token': apiKey,
-      },
+      headers: { 'Content-Type': 'application/json', '17token': apiKey },
       body: JSON.stringify(cleanNumbers.map((num) => ({ number: num }))),
       signal: AbortSignal.timeout(10_000),
     });
 
     if (regRes.ok) {
-      // 5,000ms delay to allow 17TRACK to complete its carrier crawl
       await sleep(5000);
     }
 
-    // 2. Fetch live status
     const trackRes = await fetch('https://api.17track.net/track/v2.2/gettrackinfo', {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        '17token': apiKey,
-      },
+      headers: { 'Content-Type': 'application/json', '17token': apiKey },
       body: JSON.stringify(cleanNumbers.map((num) => ({ number: num }))),
       signal: AbortSignal.timeout(10_000),
     });
 
     if (!trackRes.ok) return [];
-
-    const data = (await trackRes.json()) as {
-      code: number;
-      data?: {
-        accepted?: any[];
-      };
-    };
-
+    const data = (await trackRes.json()) as { data?: { accepted?: any[] } };
     const accepted = data.data?.accepted || [];
     for (const item of accepted) {
       const parsedUpdate = extract17TrackUpdate(item);
-      if (parsedUpdate) {
-        results.push(parsedUpdate);
-      } else if (item.track) {
-        // Fallback for legacy 17TRACK format
-        const track = item.track;
-        results.push({
-          trackingNumber: item.number,
-          status: map17TrackStatus(track.e),
-          lastEventText: track.z0?.z,
-          latestLocation: track.z0?.c,
-          carrier: track.w1,
-          lastEventTimeIso: track.z0?.a ? new Date(track.z0.a).toISOString() : undefined,
-          updatedAtIso: track.z0?.a ? new Date(track.z0.a).toISOString() : new Date().toISOString(),
-        });
-      }
+      if (parsedUpdate) results.push(parsedUpdate);
     }
   } catch (err) {
-    console.warn('[CARRIER] Failed to query 17TRACK API:', err instanceof Error ? err.message : String(err));
+    console.warn('[17TRACK] API query failed:', err instanceof Error ? err.message : String(err));
   }
-
   return results;
 }
 
 /**
- * Checks all active packages against carrier tracking endpoints and updates their status in SQLite.
+ * Checks all active packages against 17TRACK and updates SQLite.
  */
 export async function syncCarrierStatuses(): Promise<{ checked: number; updated: number }> {
   const activePackages = getActiveTrackedPackages();
+  const codes = activePackages
+    .map((p) => p.tracking_number.trim())
+    .filter(Boolean);
+
+  if (codes.length === 0) {
+    return { checked: 0, updated: 0 };
+  }
+
+  const email = process.env.SEVENTEENTRACK_EMAIL;
+  const pass = process.env.SEVENTEENTRACK_PASSWORD;
+  const apiKey = process.env.SEVENTEENTRACK_KEY || process.env.TRACK17_KEY;
+
+  let updates: CarrierWebhookUpdate[] = [];
+
+  if (email && pass) {
+    try {
+      updates = await sync17TrackBuyer(codes, email, pass);
+    } catch (err) {
+      console.warn('[17TRACK] Consumer account sync failed:', err instanceof Error ? err.message : String(err));
+    }
+  } else if (apiKey) {
+    updates = await fetch17TrackStatus(codes, apiKey);
+  } else {
+    console.info('[CARRIER] No 17TRACK credentials configured (set SEVENTEENTRACK_EMAIL and SEVENTEENTRACK_PASSWORD in .env).');
+    return { checked: codes.length, updated: 0 };
+  }
+
   let updatedCount = 0;
-  let checkedCount = 0;
-
-  const seventeenTrackKey = process.env.SEVENTEENTRACK_KEY || process.env.TRACK17_KEY;
-  const numbersFor17Track: string[] = [];
-
-  for (const pkg of activePackages) {
-    const code = pkg.tracking_number.trim();
-    if (!code) continue;
-
-    checkedCount++;
-
-    // 1. Direct Česká pošta check for domestic and postal handover codes
-    const isCzechOrPostal =
-      /^(DR|RR|BA|NP|VL)[0-9]{9,10}[A-Z]?$/i.test(code) ||
-      /^[A-Z]{2}[0-9]{9}(DE|CZ|NL|FR|GB|PL|AT|SK)$/i.test(code) ||
-      pkg.carrier?.toLowerCase().includes('posta') ||
-      pkg.carrier?.toLowerCase().includes('czech');
-
-    if (isCzechOrPostal) {
-      const result = await fetchCeskaPostaTracking(code);
-      if (result) {
-        const updatePayload: CarrierWebhookUpdate = {
-          trackingNumber: code,
-          carrier: pkg.carrier || result.carrier,
-          status: result.status,
-          latestLocation: result.latestLocation,
-          lastEventText: result.lastEventText,
-          updatedAtIso: result.updatedAtIso,
-        };
-        const didUpdate = updatePackageFromCarrier(updatePayload);
-        if (didUpdate) updatedCount++;
-        continue;
-      }
-    }
-
-    // Queue for 17TRACK if API key configured
-    if (seventeenTrackKey) {
-      numbersFor17Track.push(code);
+  for (const u of updates) {
+    if (updatePackageFromCarrier(u)) {
+      updatedCount++;
     }
   }
 
-  // Batch query 17TRACK
-  if (seventeenTrackKey && numbersFor17Track.length > 0) {
-    const results = await fetch17TrackStatus(numbersFor17Track, seventeenTrackKey);
-    for (const r of results) {
-      const didUpdate = updatePackageFromCarrier(r);
-      if (didUpdate) updatedCount++;
-    }
-  }
-
-  return { checked: checkedCount, updated: updatedCount };
+  return { checked: codes.length, updated: updatedCount };
 }

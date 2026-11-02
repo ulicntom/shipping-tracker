@@ -1,3 +1,13 @@
+export type PackageStatus = 'ordered' | 'shipped' | 'out_for_delivery' | 'delivered' | 'exception';
+
+export const STATUS_RANKS: Record<PackageStatus, number> = {
+  ordered: 1,
+  shipped: 2,
+  out_for_delivery: 3,
+  delivered: 4,
+  exception: 5,
+};
+
 export interface GmailHeader {
   name: string;
   value: string;
@@ -40,4 +50,31 @@ export interface OAuthTokens {
   accessToken: string;
   refreshToken: string;
   expiresAtMs: number;
+}
+
+export interface PackageRecord {
+  id?: number;
+  threadId: string;
+  lastGmailMessageId: string;
+  orderId?: string | null;
+  trackingNumber?: string | null;
+  carrier?: string | null;
+  merchant?: string | null;
+  itemSummary?: string | null;
+  status: PackageStatus;
+  statusRank: number;
+  latestLocation?: string | null;
+  orderedAtIso?: string | null;
+  updatedAtIso: string;
+}
+
+export interface ExtractedShipment {
+  isShipping: boolean;
+  orderId?: string | null;
+  trackingNumber?: string | null;
+  carrier?: string | null;
+  merchant?: string | null;
+  itemSummary?: string | null;
+  status: PackageStatus;
+  latestLocation?: string | null;
 }

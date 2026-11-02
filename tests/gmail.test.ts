@@ -7,8 +7,8 @@ import {
   getTokens,
   markEmailProcessed,
   isEmailProcessed,
-  setEncryptionKey,
 } from '../src/db.ts';
+import { setEncryptionKey } from '../src/crypto.ts';
 import {
   cleanHtml,
   extractMimeBodies,

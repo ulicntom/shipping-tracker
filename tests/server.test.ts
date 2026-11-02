@@ -1,0 +1,107 @@
+import { test, beforeEach, afterEach } from 'node:test';
+import assert from 'node:assert';
+import type { AddressInfo } from 'node:net';
+import { createServer, getCarrierTrackingUrl } from '../src/server.ts';
+import { initDb, closeDb, reconcilePackage } from '../src/db.ts';
+
+let server: ReturnType<typeof createServer>;
+let baseUrl = '';
+
+beforeEach(async () => {
+  initDb(':memory:');
+  server = createServer();
+  await new Promise<void>((resolve) =>
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address() as AddressInfo;
+      baseUrl = `http://127.0.0.1:${addr.port}`;
+      resolve();
+    })
+  );
+});
+
+afterEach(async () => {
+  server.closeAllConnections();
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+  closeDb();
+});
+
+test('getCarrierTrackingUrl generates accurate carrier links', () => {
+  assert.strictEqual(
+    getCarrierTrackingUrl('UPS', '1Z9999999999999999'),
+    'https://www.ups.com/track?tracknum=1Z9999999999999999'
+  );
+  assert.strictEqual(
+    getCarrierTrackingUrl('USPS', '9400111899562549887712'),
+    'https://tools.usps.com/go/TrackConfirmAction?tLabels=9400111899562549887712'
+  );
+  assert.strictEqual(
+    getCarrierTrackingUrl('FedEx', '123456789012'),
+    'https://www.fedex.com/fedextrack/?trknbr=123456789012'
+  );
+  assert.strictEqual(
+    getCarrierTrackingUrl('DHL Express', '1234567890'),
+    'https://www.dhl.com/en/express/tracking.html?AWB=1234567890'
+  );
+});
+
+test('GET / renders dashboard with packages', async () => {
+  reconcilePackage({
+    threadId: 'th-1',
+    messageId: 'msg-1',
+    receivedAtIso: '2026-11-02T12:00:00.000Z',
+    shipment: {
+      isShipping: true,
+      trackingNumber: '1Z9999999999999999',
+      carrier: 'UPS',
+      merchant: 'Amazon',
+      itemSummary: 'Mechanical Keyboard',
+      status: 'shipped',
+    },
+  });
+
+  const res = await fetch(`${baseUrl}/`);
+  assert.strictEqual(res.status, 200);
+  const html = await res.text();
+
+  assert.ok(html.includes('Package Tracker'));
+  assert.ok(html.includes('Mechanical Keyboard'));
+  assert.ok(html.includes('1Z9999999999999999'));
+  assert.ok(html.includes('Amazon'));
+  assert.ok(html.includes('UPS'));
+});
+
+test('GET /api/packages returns JSON array', async () => {
+  reconcilePackage({
+    threadId: 'th-2',
+    messageId: 'msg-2',
+    receivedAtIso: '2026-11-02T14:00:00.000Z',
+    shipment: {
+      isShipping: true,
+      trackingNumber: '9400123456789012345678',
+      carrier: 'USPS',
+      merchant: 'Target',
+      itemSummary: 'Coffee Beans',
+      status: 'delivered',
+    },
+  });
+
+  const res = await fetch(`${baseUrl}/api/packages`);
+  assert.strictEqual(res.status, 200);
+  const json = (await res.json()) as Array<{ trackingNumber: string; status: string }>;
+
+  assert.strictEqual(json.length, 1);
+  assert.strictEqual(json[0].trackingNumber, '9400123456789012345678');
+  assert.strictEqual(json[0].status, 'delivered');
+});
+
+test('POST /api/webhook accepts payload', async () => {
+  const res = await fetch(`${baseUrl}/api/webhook`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ event: 'delivery_update', tracking: '1Z999' }),
+  });
+
+  assert.strictEqual(res.status, 200);
+  const json = (await res.json()) as { received: boolean };
+  assert.strictEqual(json.received, true);
+});

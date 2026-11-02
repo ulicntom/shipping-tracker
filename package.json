@@ -6,12 +6,13 @@
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "scripts": {
-    "test": "node --env-file-if-exists=.env --test tests/**/*.test.ts",
+    "start": "node --experimental-strip-types --dns-result-order=ipv4first --env-file-if-exists=.env src/server.ts",
+    "sync": "node --experimental-strip-types --dns-result-order=ipv4first --env-file-if-exists=.env -e 'import { syncPipeline } from \"./src/server.ts\"; await syncPipeline();'",
+    "auth": "node --experimental-strip-types --dns-result-order=ipv4first --env-file-if-exists=.env src/auth-cli.ts",
+    "test": "node --experimental-strip-types --env-file-if-exists=.env --test tests/**/*.test.ts",
     "typecheck": "tsc --noEmit",
     "build": "tsc -p tsconfig.build.json",
-    "gen-key": "node -e \"console.log(require('node:crypto').randomBytes(32).toString('hex'))\"",
-    "auth": "node --env-file-if-exists=.env scripts/auth.ts",
-    "fetch": "node --env-file-if-exists=.env scripts/fetch-emails.ts"
+    "gen-key": "node -e \"console.log(require('node:crypto').randomBytes(32).toString('hex'))\""
   },
   "keywords": [
     "gmail",

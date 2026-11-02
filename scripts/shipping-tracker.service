@@ -1,0 +1,15 @@
+[Unit]
+Description=Zero-Dependency Package Tracker Daemon & Web Dashboard
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/tomas/Projects/shipping-tracker
+ExecStart=/usr/bin/node --experimental-strip-types --dns-result-order=ipv4first --env-file=.env src/server.ts
+Restart=on-failure
+RestartSec=10s
+Environment=NODE_ENV=production
+
+[Install]
+WantedBy=default.target

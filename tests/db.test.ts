@@ -8,8 +8,8 @@ import {
   saveTokens,
   isEmailProcessed,
   markEmailProcessed,
-  setEncryptionKey,
 } from '../src/db.ts';
+import { setEncryptionKey } from '../src/crypto.ts';
 
 beforeEach(() => {
   setEncryptionKey('0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef');
@@ -51,16 +51,14 @@ test('saveTokens encrypts tokens at rest and getTokens retrieves them', () => {
   const db = getDb();
   const rawRow = db.prepare('SELECT * FROM auth_tokens WHERE id = 1').get() as {
     id: number;
-    encrypted_tokens: string;
-    iv: string;
-    auth_tag: string;
+    encrypted_payload: string;
     expires_at_ms: number;
   };
 
   assert.ok(rawRow, 'raw row must exist');
   assert.strictEqual(rawRow.id, 1);
-  assert.ok(!rawRow.encrypted_tokens.includes('test-access-token-123'), 'access token must not be plaintext');
-  assert.ok(!rawRow.encrypted_tokens.includes('test-refresh-token-456'), 'refresh token must not be plaintext');
+  assert.ok(!rawRow.encrypted_payload.includes('test-access-token-123'), 'access token must not be plaintext');
+  assert.ok(!rawRow.encrypted_payload.includes('test-refresh-token-456'), 'refresh token must not be plaintext');
 
   // Verify getTokens decrypts correctly
   const loadedTokens = getTokens();
@@ -117,11 +115,12 @@ test('packages table supports package persistence', () => {
   const db = getDb();
   const insertStmt = db.prepare(`
     INSERT INTO packages (
-      gmail_message_id, tracking_number, carrier, merchant, item_summary, status, received_at_iso
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      thread_id, last_gmail_message_id, tracking_number, carrier, merchant, item_summary, status, updated_at_iso
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
   insertStmt.run(
+    'thread-100',
     'msg-100',
     '1Z9999999999999999',
     'UPS',

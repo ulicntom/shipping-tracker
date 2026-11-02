@@ -410,10 +410,18 @@ export function extractWithRegex(email: ParsedEmail): ExtractedShipment {
     itemSummary = subjectClean.slice(0, 100);
   }
 
+  // Exclude food delivery and digital invoices unless an explicit parcel tracking number is found
+  const isExcludedService =
+    !trackingNumber &&
+    /\b(uber eats|wolt|bolt food|doordash|grubhub|rohlik|košík|kosik|steam store|playstation store|nintendo eshop|apple services|spotify|netflix)\b/i.test(
+      fullText
+    );
+
   const isShipping = Boolean(
-    trackingNumber ||
-    orderId ||
-    /ship|delivery|tracking|package|order|balík|balicek|zasilka|zásilka|doručení|doprava/i.test(fullText)
+    !isExcludedService &&
+    (trackingNumber ||
+      orderId ||
+      /ship|delivery|tracking|package|order|balík|balicek|zasilka|zásilka|doručení|doprava/i.test(fullText))
   );
 
   return {

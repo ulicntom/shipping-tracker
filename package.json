@@ -12,6 +12,7 @@
     "test": "node --experimental-strip-types --env-file-if-exists=.env --test tests/**/*.test.ts",
     "typecheck": "tsc --noEmit",
     "build": "tsc -p tsconfig.build.json",
+    "test:extract": "node --experimental-strip-types --dns-result-order=ipv4first --env-file-if-exists=.env src/test-extractor.ts",
     "gen-key": "node -e \"console.log(require('node:crypto').randomBytes(32).toString('hex'))\""
   },
   "keywords": [

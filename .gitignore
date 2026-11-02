@@ -2,7 +2,9 @@ node_modules/
 dist/
 *.sqlite
 *.sqlite-wal
+*.sqlite-shm
 *.sqlite-journal
+docs/
 .env
 .env.*
 !.env.example

@@ -92,6 +92,71 @@ export async function syncPipeline(): Promise<{
   }
 }
 
+function escapeHtml(str?: string | null): string {
+  if (!str) return '';
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function renderTrackingCell(pkg: PackageRecord): string {
+  const primary = (pkg.trackingNumber ?? '').trim();
+  const orderId = (pkg.orderId ?? '').trim();
+
+  let altCodes: string[] = [];
+  if (pkg.altTrackingNumbers) {
+    if (Array.isArray(pkg.altTrackingNumbers)) {
+      altCodes = pkg.altTrackingNumbers.map((c) => String(c).trim()).filter(Boolean);
+    } else if (typeof pkg.altTrackingNumbers === 'string') {
+      try {
+        const parsed = JSON.parse(pkg.altTrackingNumbers);
+        if (Array.isArray(parsed)) {
+          altCodes = parsed.map((c) => String(c).trim()).filter(Boolean);
+        }
+      } catch {
+        altCodes = [];
+      }
+    }
+  }
+
+  if (!primary && altCodes.length === 0) {
+    if (orderId) {
+      return `<code class="ref-only" title="Order / Pickup Reference">#${escapeHtml(orderId)}</code>`;
+    }
+    return `<span class="muted">No code</span>`;
+  }
+
+  const primaryUrl = getCarrierTrackingUrl(pkg.carrier, primary);
+  const primaryHtml = primaryUrl
+    ? `<a href="${primaryUrl}" target="_blank" rel="noopener noreferrer"><code>${escapeHtml(primary)}</code></a>`
+    : `<code>${escapeHtml(primary)}</code>`;
+
+  const altHtml = altCodes
+    .map((code) => {
+      const url = getCarrierTrackingUrl(pkg.carrier, code);
+      return url
+        ? `<a href="${url}" target="_blank" rel="noopener noreferrer" class="alt-code"><code>${escapeHtml(code)}</code></a>`
+        : `<code class="alt-code">${escapeHtml(code)}</code>`;
+    })
+    .join(' ');
+
+  const orderBadge =
+    orderId && orderId !== primary
+      ? `<div class="order-sub" style="font-size: 0.8em; margin-top: 2px;">Order: <code>#${escapeHtml(orderId)}</code></div>`
+      : '';
+
+  return `
+    <div class="tracking-cell">
+      <div>${primaryHtml}</div>
+      ${altHtml ? `<div class="alt-list" style="font-size: 0.8em; margin-top: 2px;">Alt: ${altHtml}</div>` : ''}
+      ${orderBadge}
+    </div>
+  `;
+}
+
 function renderDashboardHtml(packages: PackageRecord[]): string {
   const active = packages.filter((p) => p.status !== 'delivered');
   const delivered = packages.filter((p) => p.status === 'delivered');
@@ -124,8 +189,7 @@ function renderDashboardHtml(packages: PackageRecord[]): string {
             <th>Merchant</th>
             <th>Items</th>
             <th>Carrier</th>
-            <th>Tracking #</th>
-            <th>Order ID</th>
+            <th>Tracking / Reference</th>
             <th>Location / Event</th>
             <th style="width: 130px;">Updated</th>
             <th style="width: 100px;">Actions</th>
@@ -134,36 +198,11 @@ function renderDashboardHtml(packages: PackageRecord[]): string {
         <tbody>
           ${items
             .map((pkg) => {
-              const url = getCarrierTrackingUrl(pkg.carrier, pkg.trackingNumber, pkg.orderId);
-              let trackLink = pkg.trackingNumber
-                ? url
-                  ? `<a href="${url}" target="_blank" rel="noopener noreferrer" class="mono">${pkg.trackingNumber}</a>`
-                  : `<span class="mono">${pkg.trackingNumber}</span>`
-                : '<span class="meta-text">—</span>';
-
-              if (pkg.altTrackingNumbers && pkg.altTrackingNumbers.length > 0) {
-                const altLinks = pkg.altTrackingNumbers
-                  .map((alt) => {
-                    const u = getCarrierTrackingUrl(pkg.carrier, alt, pkg.orderId);
-                    return u
-                      ? `<a href="${u}" target="_blank" rel="noopener noreferrer" class="mono">${alt}</a>`
-                      : `<span class="mono">${alt}</span>`;
-                  })
-                  .join(', ');
-                trackLink += `<div class="meta-text" style="font-size: 0.8em; margin-top: 2px;">alt: ${altLinks}</div>`;
-              }
-
-              const orderId = pkg.orderId
-                ? url && !pkg.trackingNumber
-                  ? `<a href="${url}" target="_blank" rel="noopener noreferrer" class="mono">${pkg.orderId}</a>`
-                  : `<span class="mono">${pkg.orderId}</span>`
-                : '<span class="meta-text">—</span>';
-
               let locationCell = '<span class="meta-text">—</span>';
               if (pkg.latestLocation && pkg.lastEventText) {
-                locationCell = `<div>${pkg.latestLocation}</div><div class="meta-text" style="font-size: 0.8em; margin-top: 2px;">${pkg.lastEventText}</div>`;
+                locationCell = `<div>${escapeHtml(pkg.latestLocation)}</div><div class="meta-text" style="font-size: 0.8em; margin-top: 2px;">${escapeHtml(pkg.lastEventText)}</div>`;
               } else if (pkg.latestLocation || pkg.lastEventText) {
-                locationCell = `<div>${pkg.latestLocation || pkg.lastEventText}</div>`;
+                locationCell = `<div>${escapeHtml(pkg.latestLocation || pkg.lastEventText)}</div>`;
               }
 
               const updatedDate = pkg.updatedAtIso
@@ -183,11 +222,10 @@ function renderDashboardHtml(packages: PackageRecord[]): string {
               return `
                 <tr>
                   <td>${formatStatus(pkg.status)}</td>
-                  <td><strong>${pkg.merchant || 'Unknown'}</strong></td>
-                  <td>${pkg.itemSummary || 'Package Shipment'}</td>
-                  <td>${pkg.carrier || '<span class="meta-text">—</span>'}</td>
-                  <td>${trackLink}</td>
-                  <td>${orderId}</td>
+                  <td><strong>${escapeHtml(pkg.merchant || 'Unknown')}</strong></td>
+                  <td>${escapeHtml(pkg.itemSummary || 'Package Shipment')}</td>
+                  <td>${pkg.carrier ? escapeHtml(pkg.carrier) : '<span class="meta-text">—</span>'}</td>
+                  <td>${renderTrackingCell(pkg)}</td>
                   <td>${locationCell}</td>
                   <td class="meta-text">${updatedDate}</td>
                   <td>${actionBtn}</td>
@@ -225,7 +263,20 @@ function renderDashboardHtml(packages: PackageRecord[]): string {
             button { background: #262626; color: #eee; border-color: #555; }
             hr { border-color: #333; }
             .summary-box { background: #1a1a1a; border-color: #333 !important; }
+            .alt-list, .order-sub { color: #aaa !important; }
+            .muted { color: #777 !important; }
+            .ref-only { color: #66b2ff !important; }
           }
+          code {
+            font-family: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", Menlo, monospace;
+            font-size: 0.85rem;
+          }
+          .tracking-cell { line-height: 1.35; }
+          .alt-list { font-size: 0.8em; color: #555; margin-top: 2px; }
+          .alt-code { margin-left: 2px; }
+          .order-sub { font-size: 0.8em; color: #555; margin-top: 2px; }
+          .muted { color: #888; font-style: italic; font-size: 0.85rem; }
+          .ref-only { font-weight: 600; color: #0055aa; }
           header {
             display: flex;
             justify-content: space-between;

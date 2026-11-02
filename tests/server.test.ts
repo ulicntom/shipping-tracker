@@ -29,20 +29,21 @@ afterEach(async () => {
 test('getCarrierTrackingUrl generates accurate carrier links', () => {
   assert.strictEqual(
     getCarrierTrackingUrl('UPS', '1Z9999999999999999'),
-    'https://www.ups.com/track?tracknum=1Z9999999999999999'
+    'https://t.17track.net/en#nums=1Z9999999999999999'
   );
   assert.strictEqual(
     getCarrierTrackingUrl('USPS', '9400111899562549887712'),
-    'https://tools.usps.com/go/TrackConfirmAction?tLabels=9400111899562549887712'
+    'https://t.17track.net/en#nums=9400111899562549887712'
   );
   assert.strictEqual(
     getCarrierTrackingUrl('FedEx', '123456789012'),
-    'https://www.fedex.com/fedextrack/?trknbr=123456789012'
+    'https://t.17track.net/en#nums=123456789012'
   );
   assert.strictEqual(
     getCarrierTrackingUrl('DHL Express', '1234567890'),
-    'https://www.dhl.com/en/express/tracking.html?AWB=1234567890'
+    'https://t.17track.net/en#nums=1234567890'
   );
+  assert.strictEqual(getCarrierTrackingUrl(null, ''), null);
 });
 
 test('GET / renders dashboard with packages', async () => {

@@ -190,35 +190,38 @@ test('extractWithRegex identifies European and Czech carriers', () => {
   assert.strictEqual(cpRes.status, 'out_for_delivery');
 });
 
-test('getCarrierTrackingUrl generates accurate links for European carriers and fallback', () => {
+test('getCarrierTrackingUrl routes all tracking numbers to 17TRACK and returns null for empty', () => {
   assert.strictEqual(
     getCarrierTrackingUrl('Packeta', 'Z1234567890'),
-    'https://tracking.packeta.com/en/?id=Z1234567890'
+    'https://t.17track.net/en#nums=Z1234567890'
   );
   assert.strictEqual(
     getCarrierTrackingUrl('PPL', '41234567890'),
-    'https://www.ppl.cz/vyhledat-zasilku?shipmentId=41234567890'
+    'https://t.17track.net/en#nums=41234567890'
   );
   assert.strictEqual(
     getCarrierTrackingUrl('DPD', '01234567890123'),
-    'https://tracking.dpd.de/status/en_US/parcel/01234567890123'
+    'https://t.17track.net/en#nums=01234567890123'
   );
   assert.strictEqual(
     getCarrierTrackingUrl('GLS', '12345678901'),
-    'https://gls-group.com/GROUP/en/parcel-tracking?match=12345678901'
+    'https://t.17track.net/en#nums=12345678901'
   );
   assert.strictEqual(
     getCarrierTrackingUrl('Česká pošta', 'DR1234567890C'),
-    'https://www.postaonline.cz/trackandtrace/-/zasilka/cislo?parcelNumbers=DR1234567890C'
+    'https://t.17track.net/en#nums=DR1234567890C'
+  );
+  assert.strictEqual(
+    getCarrierTrackingUrl('YunExpress', 'YT2630200704530542'),
+    'https://t.17track.net/en#nums=YT2630200704530542'
   );
   assert.strictEqual(
     getCarrierTrackingUrl('Unknown Courier', 'XYZ987654321'),
     'https://t.17track.net/en#nums=XYZ987654321'
   );
-  assert.strictEqual(
-    getCarrierTrackingUrl('Amazon', '', '112-9988776-5544332'),
-    'https://www.amazon.com/your-orders/orders?search=112-9988776-5544332'
-  );
+  assert.strictEqual(getCarrierTrackingUrl('Amazon', '', '112-9988776-5544332'), null);
+  assert.strictEqual(getCarrierTrackingUrl(null, '   '), null);
+  assert.strictEqual(getCarrierTrackingUrl(null, null), null);
 });
 
 test('extractBatchWithGemini chunks emails, handles retry on 429, and returns map', async () => {

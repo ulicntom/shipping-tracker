@@ -514,65 +514,15 @@ export function extractWithRegex(email: ParsedEmail): ExtractedShipment {
 }
 
 /**
- * Generates direct carrier tracking URLs with support for major global and European carriers,
- * falling back to 17TRACK.
+ * Routes tracking numbers to 17TRACK universal tracker.
  */
 export function getCarrierTrackingUrl(
-  carrier?: string | null,
+  _carrier?: string | null,
   trackingNumber?: string | null,
-  orderId?: string | null
+  _orderId?: string | null
 ): string | null {
   const code = (trackingNumber ?? '').trim();
-  if (!code) {
-    if (orderId && carrier?.toLowerCase().includes('amazon')) {
-      return `https://www.amazon.com/your-orders/orders?search=${encodeURIComponent(orderId)}`;
-    }
-    return null;
-  }
-  const c = (carrier ?? '').toLowerCase();
-
-  if (c.includes('yun') || /^YT[0-9]{16}$/i.test(code)) {
-    return `https://www.yuntrack.com/parcelTracking?id=${encodeURIComponent(code)}`;
-  }
-  if (c.includes('cainiao') || /^[A-Z]{2}[0-9]{14}$/i.test(code)) {
-    return `https://global.cainiao.com/new_detail.html?mailNoList=${encodeURIComponent(code)}`;
-  }
-  if (c.includes('ups') || /^1Z[0-9A-Z]{16}$/i.test(code)) {
-    return `https://www.ups.com/track?tracknum=${encodeURIComponent(code)}`;
-  }
-  if (c.includes('usps') || /^(94|92|93)[0-9]{20}$/.test(code)) {
-    return `https://tools.usps.com/go/TrackConfirmAction?tLabels=${encodeURIComponent(code)}`;
-  }
-  if (c.includes('fedex')) {
-    return `https://www.fedex.com/fedextrack/?trknbr=${encodeURIComponent(code)}`;
-  }
-  if (c.includes('dhl')) {
-    return `https://www.dhl.com/en/express/tracking.html?AWB=${encodeURIComponent(code)}`;
-  }
-  if (c.includes('zasilkovna') || c.includes('zásilkovna') || c.includes('packeta') || /^Z[0-9]{9,10}$/i.test(code)) {
-    return `https://tracking.packeta.com/en/?id=${encodeURIComponent(code)}`;
-  }
-  if (c.includes('ppl')) {
-    return `https://www.ppl.cz/vyhledat-zasilku?shipmentId=${encodeURIComponent(code)}`;
-  }
-  if (c.includes('dpd')) {
-    return `https://tracking.dpd.de/status/en_US/parcel/${encodeURIComponent(code)}`;
-  }
-  if (c.includes('gls')) {
-    return `https://gls-group.com/GROUP/en/parcel-tracking?match=${encodeURIComponent(code)}`;
-  }
-  if (c.includes('postnl') || /^[A-Z]{2}[0-9]{9}NL$/i.test(code)) {
-    return `https://postnl.post/tracktrace/?postalCode=&parcelHandedOver=true&id=${encodeURIComponent(code)}`;
-  }
-  if (
-    c.includes('ceska posta') ||
-    c.includes('česká pošta') ||
-    c.includes('balikovna') ||
-    c.includes('balíkovna') ||
-    /^DR[0-9]{9,10}[A-Z]{1,2}$/i.test(code)
-  ) {
-    return `https://www.postaonline.cz/trackandtrace/-/zasilka/cislo?parcelNumbers=${encodeURIComponent(code)}`;
-  }
+  if (!code) return null;
   return `https://t.17track.net/en#nums=${encodeURIComponent(code)}`;
 }
 

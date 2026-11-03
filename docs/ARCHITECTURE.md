@@ -17,6 +17,8 @@ The sync runs at startup, every 30 minutes, after a web Gmail login, and on dema
 
 ## Extraction
 
+- **Input text** (`gmail.ts`): the plain-text part when it has 100+ characters, otherwise the HTML through `cleanHtml`. That means tags, styles and scripts are stripped, numeric and common named entities are decoded, and zero-width characters (`&zwnj;` padding, soft hyphens, BOMs) are removed. The text is cut to `MAX_EMAIL_TEXT_CHARS` (8,000); the `[Extracted Link Data]` block with codes found in link URLs is appended *after* the cut, so it always survives.
+
 - **Gemini** (`extractBatchWithGemini`): 5 emails per request with a JSON response schema. Calls are paced at least 4.2 s apart (free tier: 15 RPM), and 429/5xx responses get up to 3 retries that honour `Retry-After`. The model comes from `GEMINI_MODEL` (default `gemini-3.5-flash`).
 - **Gemini is the only extractor.** There is no regex fallback; without `GEMINI_API_KEY`, emails are left unprocessed and only 17TRACK statuses refresh.
 - **Gemini failures:** each Gemini batch of 5 is retried on 429/5xx, timeouts and network errors. Emails in a batch that still fails stay unprocessed and are retried on every sync, however long an outage lasts. An email left out of a *successful* answer is retried too, but after 3 such syncs it's logged and marked not shipping (`extraction_attempts` table), so it can't burn quota forever. Alternates Gemini reports are dropped when they equal the order ID, and they never merge a package that belongs to a different order.

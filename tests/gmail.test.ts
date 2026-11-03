@@ -11,6 +11,7 @@ import {
 import { setEncryptionKey } from '../src/crypto.ts';
 import {
   cleanHtml,
+  MAX_EMAIL_TEXT_CHARS,
   extractUrlIdentifiers,
   extractMimeBodies,
   getValidAccessToken,
@@ -62,13 +63,35 @@ test('cleanHtml strips script, style, head, svg blocks and decodes entities', ()
   assert.ok(cleaned.includes("'Fast'"), 'apostrophe decoded');
 });
 
-test('cleanHtml collapses multiple blank lines and enforces 4,000 character limit', () => {
-  const longText = 'A'.repeat(5000);
+test('cleanHtml collapses multiple blank lines and cuts the text at MAX_EMAIL_TEXT_CHARS', () => {
+  const longText = 'A'.repeat(MAX_EMAIL_TEXT_CHARS + 2000);
   const html = `<p>${longText}</p><br><br><br><br><p>End</p>`;
   const cleaned = cleanHtml(html);
 
-  assert.strictEqual(cleaned.length, 4000);
+  assert.strictEqual(cleaned.length, MAX_EMAIL_TEXT_CHARS);
   assert.strictEqual(cleaned.slice(0, 5), 'AAAAA');
+});
+
+test('cleanHtml decodes named and numeric entities', () => {
+  const cleaned = cleanHtml('<p>13:20&ndash;15:20 &copy; 2024 &hellip; caf&#233; &#x20AC;5 &bdquo;x&ldquo; &unknownthing;</p>');
+  assert.strictEqual(cleaned, '13:20–15:20 © 2024 … café €5 „x“ &unknownthing;');
+});
+
+test('cleanHtml removes &zwnj; padding and other invisible characters', () => {
+  const padding = '&zwnj; '.repeat(90);
+  const cleaned = cleanHtml(`<p>Vážený zákazníku,${padding}English version follows</p><p>a\u200Bb\uFEFFc&shy;d</p>`);
+  assert.ok(!cleaned.includes('&zwnj;'));
+  assert.ok(!/[\u200B-\u200F\uFEFF\u00AD]/.test(cleaned));
+  assert.strictEqual(cleaned, 'Vážený zákazníku, English version follows\nabcd');
+});
+
+test('cleanHtml keeps the link data block even when the email text is cut', () => {
+  const html = `<p>${'Lorem ipsum dolor sit amet. '.repeat(600)}</p><a href="https://track.example/?trackingNumber=AP00100104267837&orderId=3077428918307671">Track</a>`;
+  const cleaned = cleanHtml(html);
+  const [text, links] = cleaned.split('\n[Extracted Link Data]');
+  assert.ok(text.length <= MAX_EMAIL_TEXT_CHARS);
+  assert.ok(links?.includes('Tracking: AP00100104267837'), 'link-only code survives the cut');
+  assert.ok(links?.includes('Order ID: 3077428918307671'));
 });
 
 test('extractMimeBodies recursively decodes text/plain and text/html', () => {

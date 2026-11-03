@@ -178,9 +178,38 @@ export function extractUrlIdentifiers(html: string): {
   };
 }
 
+/** Max characters of email text sent to the extractor (the link-data block is added on top). */
+export const MAX_EMAIL_TEXT_CHARS = 8000;
+
+const NAMED_ENTITIES: Record<string, string> = {
+  nbsp: ' ', amp: '&', lt: '<', gt: '>', quot: '"', apos: "'",
+  ndash: '–', mdash: '—', hellip: '…', copy: '©', reg: '®', trade: '™', euro: '€',
+  laquo: '«', raquo: '»', lsquo: '‘', rsquo: '’', sbquo: '‚', ldquo: '“', rdquo: '”', bdquo: '„',
+  bull: '•', middot: '·', times: '×', deg: '°', pound: '£', yen: '¥', cent: '¢', sect: '§',
+  para: '¶', plusmn: '±', frac12: '½', ensp: ' ', emsp: ' ', thinsp: ' ',
+  zwnj: '\u200C', zwj: '\u200D', shy: '\u00AD', lrm: '\u200E', rlm: '\u200F',
+};
+
+/** Decodes numeric (&#123; &#x1F;) and common named HTML entities; unknown names are left as-is. */
+export function decodeEntities(text: string): string {
+  return text.replace(/&(#x[0-9a-f]+|#[0-9]+|[a-z][a-z0-9]*);/gi, (match, body: string) => {
+    if (body[0] === '#') {
+      const code = body[1] === 'x' || body[1] === 'X' ? parseInt(body.slice(2), 16) : parseInt(body.slice(1), 10);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : match;
+    }
+    return NAMED_ENTITIES[body.toLowerCase()] ?? match;
+  });
+}
+
+/** Removes zero-width / invisible characters (e.g. the &zwnj; padding in AliExpress and Česká pošta emails). */
+export function stripInvisible(text: string): string {
+  return text.replace(/[\u200B-\u200F\u2060\uFEFF\u00AD\u034F]/g, '');
+}
+
 /**
  * Strips HTML tags, removes script/style/head/svg blocks, converts <br> and </p> to newlines,
- * preserves order IDs and tracking codes from URLs, collapses whitespace, and slices to 4,000 chars.
+ * decodes entities, drops zero-width characters, collapses whitespace, cuts the text to
+ * MAX_EMAIL_TEXT_CHARS, then appends order IDs and tracking codes found in links.
  */
 export function cleanHtml(html: string): string {
   // Extract identifiers from URLs before stripping tags
@@ -197,24 +226,17 @@ export function cleanHtml(html: string): string {
   // 3. Strip remaining HTML tags
   text = text.replace(/<[^>]+>/g, '');
 
-  // Decode common HTML entities
-  text = text
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/gi, '&')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;/gi, "'")
-    .replace(/&apos;/gi, "'");
+  text = stripInvisible(decodeEntities(text));
 
   // 4. Collapse multiple spaces/newlines
   text = text
     .split('\n')
     .map((line) => line.replace(/[^\S\r\n]+/g, ' ').trim())
     .filter((line) => line.length > 0)
-    .join('\n');
+    .join('\n')
+    .slice(0, MAX_EMAIL_TEXT_CHARS);
 
-  // Format extracted link identifiers per package
+  // Link identifiers are appended after the cut, so link-only codes always reach the extractor
   if (pairs.length > 1) {
     const lines = pairs.map((p, idx) => {
       const parts: string[] = [];
@@ -230,8 +252,7 @@ export function cleanHtml(html: string): string {
     text += `\n[Extracted Link Data] ${metaTokens.join(' ')}`;
   }
 
-  // 5. Slice the final string to 4,000 characters
-  return text.slice(0, 4000);
+  return text;
 }
 
 /**
@@ -304,7 +325,10 @@ export async function fetchUnreadShippingEmails(
     let cleanBody = '';
     const htmlText = html.join('\n');
     if (plainText.length >= 100) {
-      cleanBody = plainText;
+      cleanBody = stripInvisible(plainText)
+        .split('\n')
+        .map((line) => line.replace(/[^\S\r\n]+/g, ' ').trimEnd())
+        .join('\n');
       if (htmlText) {
         const { orderIds, trackingNumbers } = extractUrlIdentifiers(htmlText);
         const metaTokens: string[] = [];

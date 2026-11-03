@@ -103,7 +103,7 @@ export async function login17TrackBuyer(email: string, pass: string): Promise<st
       'Content-Type': 'application/json',
       'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
     },
-    body: JSON.stringify({ account: email, password: encPassword }),
+    body: JSON.stringify({ account: email.trim(), password: encPassword, source: 0 }),
     signal: AbortSignal.timeout(10_000),
   });
 
@@ -113,7 +113,8 @@ export async function login17TrackBuyer(email: string, pass: string): Promise<st
 
   const data = (await res.json()) as { code: number; hint?: string };
   if (data.code !== 0 && data.code !== 200) {
-    throw new Error(`17TRACK sign-in failed (code: ${data.code}, hint: ${data.hint ?? 'invalid credentials'})`);
+    const errorMsg = data.code === -2 ? 'Parameter is incorrect' : (data.hint ?? `code ${data.code}`);
+    throw new Error(`17TRACK sign-in failed (code: ${data.code}, hint: ${errorMsg})`);
   }
 
   const setCookies = res.headers.getSetCookie?.() ?? [];
@@ -133,12 +134,14 @@ export async function call17TrackBuyerOrderApi(
   cookies: string[]
 ): Promise<{ Code: number; Message?: string; Json?: any }> {
   const cookieHeader = cookies.map((c) => c.split(';')[0]).join('; ');
+  const csrfToken = cookies.find((c) => c.includes('csrf_token='))?.match(/csrf_token=([^;]+)/)?.[1];
   const res = await fetch('https://buyer.17track.net/orderapi/call', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
       Cookie: cookieHeader,
+      ...(csrfToken ? { 'X-CSRF-Token': csrfToken } : {}),
     },
     body: JSON.stringify({
       version: '1.0',

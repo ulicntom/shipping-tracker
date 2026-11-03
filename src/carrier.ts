@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import type { CarrierWebhookUpdate, PackageRecord, PackageStatus, TrackingCheckpoint } from './types.ts';
 import {
   addAlternateTracking,
+  deduplicateExistingPackages,
   getAllPackages,
   getPackageByAlternateTracking,
   getPackageByTracking,
@@ -130,59 +131,67 @@ export function map17TrackStatus(tag: unknown): PackageStatus {
   return 'shipped';
 }
 
-/** "[Merchant] Item summary" label shown in the 17TRACK app; parsed back by rehydrateFrom17Track. */
+/**
+ * 17TRACK remark ("memo") for a code: `[Merchant] Item #order`, optionally with a trailing tag.
+ * It is the only per-code storage outside our DB, so a cold start reads merchant, item and order
+ * back from it (parseRemark). Tags: `[moved to X]` (an earlier code of package X) and `[misc]`
+ * (an archived Misc order, restored as Misc instead of delivered). Max 200 chars, single line.
+ */
+function buildRemark(
+  pkg: { merchant?: string | null; itemSummary?: string | null; orderId?: string | null },
+  tag?: string
+): string {
+  const oneLine = (v?: string | null) => (v || '').replace(/[\r\n\t]+/g, ' ').trim();
+  const merchant = oneLine(pkg.merchant);
+  const summary = oneLine(pkg.itemSummary);
+  const orderPart = pkg.orderId?.trim() ? ` #${oneLine(pkg.orderId)}` : '';
+  const tagPart = tag ? ` [${tag}]` : '';
+
+  let base = [merchant ? `[${merchant}]` : '', summary].filter(Boolean).join(' ');
+  const room = 200 - orderPart.length - tagPart.length;
+  if (base.length > room) base = base.slice(0, Math.max(0, room - 3)).trimEnd() + '...';
+  return (base + orderPart + tagPart).trim();
+}
+
 export function format17TrackRemark(pkg: {
   merchant?: string | null;
   itemSummary?: string | null;
   orderId?: string | null;
 }): string {
-  const merchant = (pkg.merchant || '').trim();
-  const summary = (pkg.itemSummary || '').trim();
-  const orderId = (pkg.orderId || '').trim();
-
-  let remark = '';
-  if (merchant && summary) remark = `[${merchant}] ${summary}`;
-  else if (merchant && orderId) remark = `[${merchant}] Order #${orderId}`;
-  else if (summary) remark = summary;
-  else if (orderId) remark = `Order #${orderId}`;
-  else if (merchant) remark = merchant;
-
-  // 17TRACK limit: 200 chars, single line
-  remark = remark.replace(/[\r\n\t]+/g, ' ').trim();
-  return remark.length > 200 ? remark.slice(0, 197) + '...' : remark;
+  return buildRemark(pkg);
 }
 
-/** Suffix on the remark of an earlier code that now belongs to another package (see archiveAlternate). */
-const MOVED_TO = /\s*\[moved to ([A-Za-z0-9]+)\]\s*$/;
+const REMARK_TAG = /\s*\[(moved to ([A-Za-z0-9]+)|misc)\]\s*$/;
 
 function formatAlternateRemark(pkg: PackageRecord): string {
-  const suffix = ` [moved to ${pkg.trackingNumber}]`;
-  return format17TrackRemark(pkg).slice(0, 200 - suffix.length).trimEnd() + suffix;
+  return buildRemark(pkg, `moved to ${pkg.trackingNumber}`);
+}
+
+/** Remark for a code archived because its package needs no more tracking. */
+function formatRetiredRemark(pkg: PackageRecord): string {
+  return buildRemark(pkg, pkg.status === 'delivered' ? undefined : 'misc');
 }
 
 /** The main code an archived earlier code points to, from its "[moved to X]" remark. */
 function movedToTracking(remark: unknown): string | null {
-  return String(remark || '').match(MOVED_TO)?.[1] ?? null;
+  return String(remark || '').match(REMARK_TAG)?.[2] ?? null;
 }
-
-/** Suffix on the remark of an archived Misc order's code, so a cold start restores it as Misc, not delivered. */
-const MISC_TAG = ' [misc]';
 
 function isMiscRemark(remark: unknown): boolean {
-  return String(remark || '').trimEnd().endsWith(MISC_TAG.trim());
+  return String(remark || '').match(REMARK_TAG)?.[1] === 'misc';
 }
 
-/** Remark for a code that is archived because its package needs no more tracking. */
-function formatRetiredRemark(pkg: PackageRecord): string {
-  if (pkg.status === 'delivered') return format17TrackRemark(pkg);
-  return format17TrackRemark(pkg).slice(0, 200 - MISC_TAG.length).trimEnd() + MISC_TAG;
-}
-
-function parseRemark(remark: unknown): { merchant: string | null; itemSummary: string | null } {
-  const str = String(remark || '').replace(MOVED_TO, '').replace(/\s*\[misc\]\s*$/, '').trim();
+function parseRemark(remark: unknown): { merchant: string | null; itemSummary: string | null; orderId: string | null } {
+  let str = String(remark || '').replace(REMARK_TAG, '').trim();
+  let orderId: string | null = null;
+  const order = str.match(/(?:^|\s)#(\S+)$/);
+  if (order) {
+    orderId = order[1];
+    str = str.slice(0, order.index).trim();
+  }
   const match = str.match(/^\[([^\]]+)\]\s*(.*)$/);
-  if (match) return { merchant: match[1].trim(), itemSummary: match[2].trim() };
-  return { merchant: str ? 'Online Order' : null, itemSummary: str || null };
+  if (match) return { merchant: match[1].trim(), itemSummary: match[2].trim() || null, orderId };
+  return { merchant: str ? 'Online Order' : null, itemSummary: str || null, orderId };
 }
 
 // ---------------------------------------------------------------------------
@@ -414,16 +423,24 @@ async function syncRemark(cookies: string[], trackInfoId: string | undefined, cu
 }
 
 /**
- * Gives archived earlier codes of a package the "[moved to X]" remark, so a cold start re-links them
- * instead of restoring them as separate delivered packages. Active ones are handled in the main loop.
+ * Keeps remarks of archived codes current: earlier codes get "[moved to X]" (so a cold start re-links
+ * them), retired codes get their delivered/[misc] remark. Active codes are handled in the main loop.
  */
 async function labelArchivedAlternates(cookies: string[]): Promise<void> {
-  const hasAlternates = getTrackedPackages({ includeDelivered: true }).some((p) => (p.altTrackingNumbers ?? []).length > 0);
-  if (!hasAlternates) return;
   for (const item of await listTracks(cookies, true)) {
-    const owner = getPackageByAlternateTracking(trackNo(item));
-    if (owner && item.FTrackInfoId) {
-      await syncRemark(cookies, String(item.FTrackInfoId), item.FRemark, formatAlternateRemark(owner));
+    const num = trackNo(item);
+    if (!num || !item.FTrackInfoId) continue;
+    const id = String(item.FTrackInfoId);
+    const owner = getPackageByAlternateTracking(num);
+    if (owner) {
+      await syncRemark(cookies, id, item.FRemark, formatAlternateRemark(owner));
+      continue;
+    }
+    // Keep a retired code's remark current (e.g. a Misc order later marked delivered), so a cold
+    // start restores the right status
+    const pkg = getPackageByTracking(num);
+    if (pkg && (pkg.status === 'delivered' || pkg.isMisc)) {
+      await syncRemark(cookies, id, item.FRemark, formatRetiredRemark(pkg));
     }
   }
 }
@@ -701,6 +718,8 @@ export async function rehydrateFrom17Track(): Promise<{ rehydrated: number }> {
     for (const { alternate, primary } of alternates) {
       addAlternateTracking(primary, alternate);
     }
+    // Restored order IDs (from remarks) let rows of the same order merge into one package
+    deduplicateExistingPackages();
 
     if (rehydrated > 0) {
       console.log(`[17TRACK] Rehydrated ${rehydrated} packages from 17TRACK cloud account.`);

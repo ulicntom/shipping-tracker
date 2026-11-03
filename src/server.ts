@@ -1,7 +1,7 @@
 import http from 'node:http';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { initDb, getAllPackages, setPackageStatus, setPackageTrackingNumber, deletePackage, getTokens } from './db.ts';
+import { initDb, getAllPackages, setPackageStatus, setPackageTrackingNumber, setPackageOrderId, deletePackage, getTokens } from './db.ts';
 import { importDbPackagesTo17Track, rehydrateFrom17Track } from './carrier.ts';
 import { syncPipeline } from './pipeline.ts';
 import { buildAuthUrl, exchangeCodeForTokens, getOAuthClient } from './oauth.ts';
@@ -125,7 +125,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     return sendJson(res, 200, getAllPackages());
   }
 
-  const pkgMatch = url.pathname.match(/^\/api\/packages\/([0-9]+)(?:\/(status|tracking))?$/);
+  const pkgMatch = url.pathname.match(/^\/api\/packages\/([0-9]+)(?:\/(status|tracking|order))?$/);
   if (pkgMatch) {
     const id = Number(pkgMatch[1]);
     const action = pkgMatch[2];
@@ -146,6 +146,16 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       return setPackageTrackingNumber(id, trackingNumber)
         ? sendJson(res, 200, { success: true, id, trackingNumber })
         : sendJson(res, 404, { error: 'Package not found, tracking number invalid, or already used by another package' });
+    }
+
+    // Link a package to an order by hand; rows of the same order merge into one
+    if (req.method === 'POST' && action === 'order') {
+      const orderId = (await readJson<{ orderId: string }>(req)).orderId?.trim();
+      if (!orderId) return sendJson(res, 400, { error: 'orderId is required' });
+      const merged = setPackageOrderId(id, orderId);
+      return merged
+        ? sendJson(res, 200, { success: true, package: merged })
+        : sendJson(res, 404, { error: 'Package not found or order number invalid' });
     }
 
     if (req.method === 'DELETE' && !action) {

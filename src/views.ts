@@ -178,10 +178,11 @@ export function renderDashboardHtml(packages: PackageRecord[], isGmailConnected:
     {
       header: 'Actions',
       width: '100px',
-      cell: (p) =>
-        p.status === 'delivered'
-          ? button(p, '↩ Revert', 'revertStatus', 'btn-revert')
-          : button(p, 'Mark Delivered', 'markDelivered'),
+      cell: (p) => `
+        <div class="actions">
+          ${p.status === 'delivered' ? button(p, '↩ Revert', 'revertStatus', 'btn-revert') : button(p, 'Mark Delivered', 'markDelivered')}
+          ${p.orderId ? '' : button(p, 'Set order #', 'promptSetOrder', 'btn-sec', 'Link to an order; merges rows of the same order')}
+        </div>`,
     },
   ];
 
@@ -205,6 +206,7 @@ export function renderDashboardHtml(packages: PackageRecord[], isGmailConnected:
         <div class="actions">
           ${button(p, 'Delivered', 'markDelivered')}
           ${button(p, '+ Track', 'promptAddTracking', 'btn-sec', 'Assign carrier tracking code')}
+          ${p.orderId ? '' : button(p, 'Set order #', 'promptSetOrder', 'btn-sec', 'Link to an order; merges rows of the same order')}
           ${button(p, '✕', 'deleteOrder', 'btn-del', 'Delete order')}
         </div>`,
     },
@@ -526,6 +528,27 @@ export function renderDashboardHtml(packages: PackageRecord[], isGmailConnected:
               } else {
                 const data = await res.json().catch(() => ({}));
                 alert('Failed to add tracking: ' + (data.error || 'Unknown error'));
+              }
+            } catch (err) {
+              alert('Error: ' + err.message);
+            }
+          }
+
+          async function promptSetOrder(btn) {
+            const id = btn.getAttribute('data-id');
+            const orderId = prompt('Order number (rows with the same order are merged into one):');
+            if (!orderId || !orderId.trim()) return;
+            try {
+              const res = await fetch('/api/packages/' + id + '/order', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ orderId: orderId.trim() }),
+              });
+              if (res.ok) {
+                window.location.reload();
+              } else {
+                const data = await res.json().catch(() => ({}));
+                alert('Failed to set order: ' + (data.error || 'Unknown error'));
               }
             } catch (err) {
               alert('Error: ' + err.message);

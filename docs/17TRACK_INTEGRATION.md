@@ -16,14 +16,14 @@ All calls are `POST https://buyer.17track.net/orderapi/call` with body `{ versio
 |---|---|---|
 | `GetTrackInfoList` | `{ IsArchived, Page, PerPage: 50 }` | list the account; pages are followed until one returns fewer than 50 items (max 20 pages) |
 | `AddTrackNo` | `{ TrackNos: [num] }` | register a number. `Code` 0 means added; `-11010101` means already present. Any other code means 17TRACK can't track it, and the package moves to Misc |
-| `SetTrackRemark` | `{ TrackInfoId, Remark }` | `[Merchant] Item summary` label (max 200 chars) |
+| `SetTrackRemark` | `{ TrackInfoId, Remark }` | `[Merchant] Item #order` label (max 200 chars), see Remarks below |
 | `SetTrackArchived` | `{ TrackInfoIds: [id] }` | archive delivered items, keeping the free account under its active-slot limit |
 
 Fields read from list items:
 
 | Field | Meaning |
 |---|---|
-| `FTrackInfoId`, `FTrackNo`, `FRemark` | account item ID, tracking number, our `[Merchant] Item` label |
+| `FTrackInfoId`, `FTrackNo`, `FRemark` | account item ID, tracking number, our `[Merchant] Item #order` label |
 | `FPackageState` | status code (table below); absent while 17TRACK is still searching |
 | `FTrackStateType` | `0` invalid (17TRACK can't track it; carrier not detected, candidates in `FFirstCarrierOptions`), `2` tracked, `3` timed out |
 | `FFirstCarrier`, `FSecondCarrier` | numeric carrier codes (origin and last-mile, `0` = none), named via `CARRIER_NAMES` in `carrier.ts` |
@@ -58,10 +58,24 @@ Archived means delivered because this app only archives packages it already cons
   2. for every listed item (`trackState`): an **invalid** one whose number is a package's primary tracking number moves that package to Misc; one that is still **searching** gets no update, so the package keeps its status; every other item gets its status, event and carrier applied;
   3. archive the delivered ones.
 
-  A listed number that is an **alternate code** of a package (an earlier code after a handover) never updates it. Instead it gets the remark `[Merchant] Item [moved to <main code>]` and is archived.
+  A listed number that is an **alternate code** of a package (an earlier code after a handover) never updates it. Instead it gets the remark `[Merchant] Item #order [moved to <main code>]` and is archived.
 
-  **Remarks** stay in sync. A newly registered code gets its `[Merchant] Item` remark straight away, and any listed main code whose remark differs is rewritten, so the database is the source and hand edits in the 17TRACK app get overwritten. When any package has alternate codes, the archived list is read as well, and archived alternates without the `[moved to X]` label get it. That costs one extra paginated call per sync.
+  **Remarks** stay in sync. A newly registered code gets its remark straight away, and any listed main code whose remark differs is rewritten, so the database is the source and hand edits in the 17TRACK app get overwritten. The archived list is read every sync as well (one extra paginated call): archived alternates get the `[moved to X]` label, and archived codes of delivered or Misc packages get their current remark, so a Misc order you later mark delivered loses its `[misc]` tag.
 
   **Codes that need no more tracking are archived**, which frees active slots. This covers the main code of a package that is delivered in the DB (including "Not found" / `FTrackStateType` 0 codes, which never report delivered themselves) and the code of a Misc order. A Misc order's remark gets a `[misc]` tag first, so a cold start restores it as a Misc order rather than as a delivered package. Numbers that aren't in the DB are never touched. This pass runs whenever any package has a tracking number, even if nothing is in transit.
 - **Dashboard "17TRACK Sync" / `npm run import:17track`** (`importDbPackagesTo17Track`): registers every tracked package, delivered ones included, sets remarks, and archives delivered ones.
 - **Cold start** (`rehydrateFrom17Track`): on an empty database (e.g. a Render free-tier redeploy), rebuilds packages from the active and archived lists, reading merchant and items back from the remarks. Active items that are invalid come back as Misc orders. Items whose remark ends in `[moved to X]` are re-attached to package X as alternate codes instead of becoming packages of their own. Archived items tagged `[misc]` come back as Misc orders (`ordered`).
+
+## Remarks
+
+The remark ("memo" in the 17TRACK app) is the only per-code storage outside the database, so it carries what a cold start needs to rebuild a package:
+
+```
+[Merchant] Item summary #order-id [tag]
+```
+
+- **Every part is optional.** The order ID is what lets a restored code match its order's emails, and lets the rebuild merge codes of the same order into one package.
+- **Tags:** `[moved to X]` marks an earlier code of package X, and `[misc]` marks an archived Misc order, which is restored as Misc rather than delivered. A package with no details at all gets just `[misc]`.
+- **Older remarks** without an order ID (`[Merchant] Item`) still parse.
+- **Restored codes with no order ID** (e.g. ones archived before this format) can be linked by hand with the dashboard's **Set order #** button, which merges them into the order's package.
+

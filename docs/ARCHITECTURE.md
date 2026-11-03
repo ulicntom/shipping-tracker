@@ -84,6 +84,7 @@ Every route except `/api/health` requires Basic auth when `DASHBOARD_PASSWORD` i
 | `GET /api/packages` | all packages as JSON |
 | `POST /api/packages/:id/status` | `{ status }`: Mark Delivered / Revert |
 | `POST /api/packages/:id/tracking` | `{ trackingNumber }`: assign a code, promote Misc to Active |
+| `POST /api/packages/:id/order` | `{ orderId }`: link a package to an order ("Set order #"); rows of that order merge into one |
 | `DELETE /api/packages/:id` | delete |
 | `POST /api/sync` | run the sync now |
 | `POST /api/sync-17track` | push packages and remarks to 17TRACK (`importDbPackagesTo17Track`) |

@@ -1,6 +1,8 @@
 import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert';
-import { initDb, closeDb, reconcilePackage, getAllPackages, getDb, getPackageById } from '../src/db.ts';
+import { initDb, closeDb, reconcilePackage, getAllPackages, getDb, getPackageById, insertFromCarrier } from '../src/db.ts';
+import { createServer } from '../src/server.ts';
+import type { AddressInfo } from 'node:net';
 import {
   rsaEncryptPassword,
   login17TrackBuyer,
@@ -227,7 +229,7 @@ test('format17TrackRemark formats clean labels and enforces 200 character limit'
     merchant: 'MCHOSE',
     orderId: '102456',
   });
-  assert.strictEqual(r2, '[MCHOSE] Order #102456');
+  assert.strictEqual(r2, '[MCHOSE] #102456');
 
   // Long text truncated to 200 chars
   const longText = 'A'.repeat(300);
@@ -538,7 +540,7 @@ test('sync labels and archives an earlier handover code instead of applying its 
   assert.strictEqual(pkg.trackingNumber, 'DR4631417236E');
   assert.strictEqual(pkg.status, 'shipped', 'the old code reporting "delivered" must not move the package');
   const remark = calls.find((c) => c.method === 'SetTrackRemark' && c.param.TrackInfoId === 'id-ap');
-  assert.strictEqual(remark?.param.Remark, '[AliExpress] DualShock board [moved to DR4631417236E]');
+  assert.strictEqual(remark?.param.Remark, '[AliExpress] DualShock board #3077428918307671 [moved to DR4631417236E]');
   assert.ok(calls.some((c) => c.method === 'SetTrackArchived' && c.param.TrackInfoIds[0] === 'id-ap'));
   assert.ok(!calls.some((c) => c.method === 'SetTrackArchived' && c.param.TrackInfoIds[0] === 'id-dr'));
 });
@@ -650,14 +652,14 @@ test('regular sync labels an already archived earlier code with "[moved to X]"',
   }
 
   const calls = mock17Track({
-    active: [{ FTrackInfoId: 'id-dr', FTrackNo: 'DR4631417236E', FRemark: '[AliExpress] DualShock board', FTrackStateType: 2, FPackageState: 10 }],
+    active: [{ FTrackInfoId: 'id-dr', FTrackNo: 'DR4631417236E', FRemark: '[AliExpress] DualShock board #3077428918307671', FTrackStateType: 2, FPackageState: 10 }],
     archived: [{ FTrackInfoId: 'id-ap', FTrackNo: 'AP00100104267837', FRemark: '[AliExpress] DualShock board', FPackageState: 40 }],
   });
 
   await syncCarrierStatuses();
 
   const remark = calls.find((c) => c.method === 'SetTrackRemark' && c.param.TrackInfoId === 'id-ap');
-  assert.strictEqual(remark?.param.Remark, '[AliExpress] DualShock board [moved to DR4631417236E]');
+  assert.strictEqual(remark?.param.Remark, '[AliExpress] DualShock board #3077428918307671 [moved to DR4631417236E]');
   assert.ok(!calls.some((c) => c.method === 'SetTrackRemark' && c.param.TrackInfoId === 'id-dr'), 'correct remark untouched');
   assert.strictEqual(getAllPackages()[0].status, 'shipped');
 });
@@ -719,4 +721,104 @@ test('rehydrate restores a "[misc]"-tagged archived code as a Misc order, not a 
   assert.strictEqual(pkg.status, 'ordered');
   assert.strictEqual(pkg.merchant, 'Alza.cz');
   assert.strictEqual(pkg.itemSummary, 'LED žárovka');
+});
+
+test('Render state: "Set order #" on the orphan AP row merges it into the DR package', async () => {
+  // DR row from email (with order + earlier AP code), AP row restored from 17TRACK without an order
+  reconcilePackage({
+    threadId: 'th-ali', messageId: 'm1', receivedAtIso: '2026-11-03T11:51:00Z',
+    shipment: { isShipping: true, orderId: '3077428918307671', trackingNumber: 'AP00100104770983', merchant: 'AliExpress', status: 'shipped' },
+  });
+  const dr = reconcilePackage({
+    threadId: 'th-ali', messageId: 'm2', receivedAtIso: '2026-11-03T11:51:30Z',
+    shipment: { isShipping: true, orderId: '3077428918307671', trackingNumber: 'DR4631417236E', merchant: 'AliExpress', status: 'shipped' },
+  });
+  const apId = insertFromCarrierForTest('AP00100104267837', '2026-11-03T11:38:00Z');
+  assert.strictEqual(getAllPackages().length, 2);
+
+  const res = await fetch(`http://127.0.0.1:${port}/api/packages/${apId}/order`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ orderId: '3077428918307671' }),
+  });
+  assert.strictEqual(res.status, 200);
+
+  const all = getAllPackages();
+  assert.strictEqual(all.length, 1);
+  assert.strictEqual(all[0].id, dr.id);
+  assert.strictEqual(all[0].trackingNumber, 'DR4631417236E');
+  assert.deepStrictEqual([...all[0].altTrackingNumbers!].sort(), ['AP00100104267837', 'AP00100104770983']);
+});
+
+test('rehydrate restores order IDs from remarks and merges codes of the same order', async () => {
+  process.env.SEVENTEENTRACK_EMAIL = 'user@test.com';
+  process.env.SEVENTEENTRACK_PASSWORD = 'password123';
+  mock17Track({
+    active: [
+      { FTrackInfoId: 'id-ap', FTrackNo: 'AP00100104267837', FRemark: '[AliExpress] DualShock board #3077428918307671', FTrackStateType: 2, FPackageState: 10, FLastEvent: JSON.stringify({ z: 'Export', a: '2026-10-28T10:00:00Z' }) },
+      { FTrackInfoId: 'id-dr', FTrackNo: 'DR4631417236E', FRemark: '[AliExpress] DualShock board #3077428918307671', FTrackStateType: 2, FPackageState: 10, FLastEvent: JSON.stringify({ z: 'Customs cleared', a: '2026-11-03T12:38:00Z' }) },
+      { FTrackInfoId: 'id-yt', FTrackNo: 'YT2630200704530542', FRemark: '[MCHOSE] L7 Mouse #MC#69229', FTrackStateType: 2, FPackageState: 10 },
+    ],
+    archived: [],
+  });
+
+  await rehydrateFrom17Track();
+
+  const all = getAllPackages();
+  assert.strictEqual(all.length, 2);
+  const ali = all.find((p) => p.merchant === 'AliExpress')!;
+  assert.strictEqual(ali.orderId, '3077428918307671');
+  assert.strictEqual(ali.trackingNumber, 'DR4631417236E');
+  assert.deepStrictEqual(ali.altTrackingNumbers, ['AP00100104267837']);
+  assert.strictEqual(ali.itemSummary, 'DualShock board');
+  const mouse = all.find((p) => p.merchant === 'MCHOSE')!;
+  assert.strictEqual(mouse.orderId, 'MC#69229');
+  assert.strictEqual(mouse.itemSummary, 'L7 Mouse');
+});
+
+test('remarks: order number included, bare "[misc]" when nothing else is known, archived remarks kept current', async () => {
+  process.env.SEVENTEENTRACK_EMAIL = 'user@test.com';
+  process.env.SEVENTEENTRACK_PASSWORD = 'password123';
+  assert.strictEqual(format17TrackRemark({ merchant: 'AliExpress', itemSummary: 'Charger', orderId: '3077416781427671' }), '[AliExpress] Charger #3077416781427671');
+  assert.ok(format17TrackRemark({ merchant: 'Store', itemSummary: 'A'.repeat(300), orderId: '12345' }).endsWith('... #12345'));
+
+  const bare = insertFromCarrierForTest('4037864535', '2026-11-03T10:00:00Z');
+  getDb().prepare("UPDATE packages SET is_misc = 1, merchant = NULL, item_summary = NULL, status = 'ordered' WHERE id = ?").run(bare);
+  const isic = insertFromCarrierForTest('5043324665', '2026-11-03T10:00:00Z');
+  getDb().prepare("UPDATE packages SET status = 'delivered', merchant = 'GTS Alive', item_summary = 'ISIC card', order_id = '118952' WHERE id = ?").run(isic);
+  // Keep the sync running
+  reconcilePackage({
+    threadId: 'th-yt', messageId: 'm-yt', receivedAtIso: '2026-11-01T10:00:00Z',
+    shipment: { isShipping: true, trackingNumber: 'YT2630200704530542', merchant: 'MCHOSE', status: 'shipped' },
+  });
+
+  const calls = mock17Track({
+    active: [{ FTrackInfoId: 'id-alza', FTrackNo: '4037864535', FTrackStateType: 0, FRemark: null }],
+    // Archived earlier as a Misc order, since marked delivered by hand
+    archived: [{ FTrackInfoId: 'id-isic', FTrackNo: '5043324665', FTrackStateType: 0, FRemark: '[GTS Alive] ISIC card [misc]' }],
+  });
+  await syncCarrierStatuses();
+
+  const remarkOf = (id: string) => calls.find((c) => c.method === 'SetTrackRemark' && c.param.TrackInfoId === id)?.param.Remark;
+  assert.strictEqual(remarkOf('id-alza'), '[misc]');
+  assert.strictEqual(remarkOf('id-isic'), '[GTS Alive] ISIC card #118952', 'no longer [misc]: a cold start restores it as delivered');
+});
+
+function insertFromCarrierForTest(trackingNumber: string, lastEventTimeIso: string): number {
+  return insertFromCarrier(
+    { trackingNumber, status: 'shipped', lastEventTimeIso, updatedAtIso: lastEventTimeIso },
+    { merchant: 'AliExpress', itemSummary: '1-10PC For DualShock 4 USB Type C Charging Port' }
+  );
+}
+
+let port = 0;
+let server: ReturnType<typeof createServer> | null = null;
+beforeEach(async () => {
+  server = createServer();
+  await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', () => resolve()));
+  port = (server.address() as AddressInfo).port;
+});
+afterEach(async () => {
+  server?.closeAllConnections();
+  await new Promise<void>((resolve) => server!.close(() => resolve()));
 });

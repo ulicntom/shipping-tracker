@@ -461,8 +461,18 @@ function trackingCodesOf(row: PackageRow): string[] {
   return codes;
 }
 
-function lastActivity(row: PackageRow): string {
-  return row.last_event_time_iso || row.updated_at_iso || '';
+/**
+ * Orders rows oldest → newest by activity: the latest carrier event (falling back to the last update
+ * when a row has none), ties broken by the last update. Emails touch updated_at_iso, so carrier
+ * events are the stronger signal for which code is live.
+ */
+function compareActivity(a: PackageRow, b: PackageRow): number {
+  const key = (r: PackageRow): [string, string] => [r.last_event_time_iso || r.updated_at_iso || '', r.updated_at_iso || ''];
+  const [a1, a2] = key(a);
+  const [b1, b2] = key(b);
+  if (a1 !== b1) return a1 < b1 ? -1 : 1;
+  if (a2 !== b2) return a2 < b2 ? -1 : 1;
+  return 0;
 }
 
 /**
@@ -474,7 +484,7 @@ function lastActivity(row: PackageRow): string {
 function mergeRows(target: PackageRow, dups: PackageRow[]): void {
   if (dups.length === 0) return;
   const rows = [target, ...dups];
-  const byActivity = [...rows].sort((a, b) => lastActivity(a).localeCompare(lastActivity(b)));
+  const byActivity = [...rows].sort(compareActivity);
   const codes: string[] = [];
   for (const code of byActivity.flatMap(trackingCodesOf)) {
     if (!codes.some((c) => c.toUpperCase() === code.toUpperCase())) codes.push(code);
@@ -669,6 +679,21 @@ export function setPackageTrackingNumber(id: number, trackingNumber: string): bo
   return true;
 }
 
+/**
+ * Sets a package's order ID by hand (UI "Set order #") and merges it with any other rows of that
+ * order, e.g. a code restored from 17TRACK without an order after a cold start.
+ */
+export function setPackageOrderId(id: number, orderId: string): PackageRecord | null {
+  if (!isValidOrderId(orderId) || !getRow(id)) return null;
+  updateRow(id, { order_id: orderId.trim(), updated_at_iso: new Date().toISOString() });
+  const row = getRow(id)!;
+  const siblings = findByOrderId(row.order_id!).filter((r) => r.id !== id && isMerchantCompatible(r.merchant, row.merchant));
+  // Merge into the oldest row so the surviving id is stable
+  const [target, ...rest] = [row, ...siblings].sort((a, b) => a.id - b.id);
+  mergeRows(target, rest);
+  return toRecord(getRow(target.id)!);
+}
+
 export function deletePackage(id: number): boolean {
   return getDb().prepare('DELETE FROM packages WHERE id = ?').run(id).changes > 0;
 }
@@ -720,10 +745,11 @@ export function updatePackageFromCarrier(update: CarrierWebhookUpdate): boolean 
 /** Inserts a package known only from the 17TRACK account (cold-start rehydration). */
 export function insertFromCarrier(
   update: CarrierWebhookUpdate,
-  details: { merchant: string | null; itemSummary: string | null }
+  details: { merchant: string | null; itemSummary: string | null; orderId?: string | null }
 ): number {
   return insertRow({
     tracking_number: update.trackingNumber,
+    order_id: details.orderId && isValidOrderId(details.orderId) ? details.orderId : null,
     carrier: update.carrier ?? null,
     merchant: details.merchant,
     item_summary: details.itemSummary,

@@ -47,6 +47,6 @@ Copy `.env.example` to `.env`.
 ## Troubleshooting
 
 - **Dashboard buttons do nothing**: the inline client script failed to parse. `npm test` checks it with `node:vm`.
-- **Gemini 429/503 or timeouts**: nothing to do. Unanswered emails stay unprocessed and are retried on the next sync; an email is only given up on after 3 syncs without an answer.
+- **Gemini 429/503 or timeouts**: nothing to do. Emails in failed batches stay unprocessed and are retried on every sync until Gemini is back. Only an email that Gemini answers *around* (it is left out of a successful response) is given up on, after 3 syncs.
 - **Gmail token expired or revoked**: run `npm run auth` locally (or use Connect Gmail on the dashboard), then update `GMAIL_REFRESH_TOKEN` on the host from `npm run print-token`.
 - **17TRACK statuses stop updating**: the buyer API is unofficial; see `docs/17TRACK_INTEGRATION.md`.

@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import type { CarrierWebhookUpdate, PackageRecord, PackageStatus, TrackingCheckpoint } from './types.ts';
 import {
   addAlternateTracking,
+  setPackageMisc,
   deduplicateExistingPackages,
   getAllPackages,
   getPackageByAlternateTracking,
@@ -132,7 +133,7 @@ export function map17TrackStatus(tag: unknown): PackageStatus {
 }
 
 /**
- * 17TRACK remark ("memo") for a code: `[Merchant] Item #order`, optionally with a trailing tag.
+ * 17TRACK remark ("memo") for a code: `[Merchant] Item {order}`, optionally with a trailing tag.
  * It is the only per-code storage outside our DB, so a cold start reads merchant, item and order
  * back from it (parseRemark). Tags: `[moved to X]` (an earlier code of package X) and `[misc]`
  * (an archived Misc order, restored as Misc instead of delivered). Max 200 chars, single line.
@@ -142,9 +143,11 @@ function buildRemark(
   tag?: string
 ): string {
   const oneLine = (v?: string | null) => (v || '').replace(/[\r\n\t]+/g, ' ').trim();
-  const merchant = oneLine(pkg.merchant);
+  // Brackets/braces are the remark's own delimiters, so they can't appear inside the parts
+  const merchant = oneLine(pkg.merchant).replace(/\[/g, '(').replace(/\]/g, ')');
   const summary = oneLine(pkg.itemSummary);
-  const orderPart = pkg.orderId?.trim() ? ` #${oneLine(pkg.orderId)}` : '';
+  const order = oneLine(pkg.orderId).replace(/[{}]/g, '');
+  const orderPart = order ? ` {${order}}` : '';
   const tagPart = tag ? ` [${tag}]` : '';
 
   let base = [merchant ? `[${merchant}]` : '', summary].filter(Boolean).join(' ');
@@ -184,14 +187,15 @@ function isMiscRemark(remark: unknown): boolean {
 function parseRemark(remark: unknown): { merchant: string | null; itemSummary: string | null; orderId: string | null } {
   let str = String(remark || '').replace(REMARK_TAG, '').trim();
   let orderId: string | null = null;
-  const order = str.match(/(?:^|\s)#(\S+)$/);
+  // "{order}" (current format) or a trailing "Order #123" (labels from before the order marker)
+  const order = str.match(/\s*\{([^{}]+)\}$/) ?? str.match(/(?:^|\s)Order #(\S+)$/);
   if (order) {
-    orderId = order[1];
+    orderId = order[1].trim();
     str = str.slice(0, order.index).trim();
   }
   const match = str.match(/^\[([^\]]+)\]\s*(.*)$/);
   if (match) return { merchant: match[1].trim(), itemSummary: match[2].trim() || null, orderId };
-  return { merchant: str ? 'Online Order' : null, itemSummary: str || null, orderId };
+  return { merchant: null, itemSummary: str || null, orderId };
 }
 
 // ---------------------------------------------------------------------------
@@ -287,6 +291,8 @@ interface TrackEvent {
 /** One entry of the GetTrackInfoList response (only the fields we use). */
 interface TrackItem {
   FTrackInfoId?: string | number;
+  /** When the code was added to the account, e.g. "2026-11-03 17:43:06" (timezone unspecified). */
+  FCreateTime?: string;
   FTrackNo?: string;
   FRemark?: string;
   FPackageState?: number;
@@ -308,6 +314,20 @@ function trackNo(item: TrackItem): string {
  * - searching: tracked but no FPackageState yet (just added, still querying the carrier);
  * - tracked: everything else.
  */
+/**
+ * How long a code may sit as invalid before we believe it: 17TRACK can list a brand-new number as
+ * "not found" until the carrier's first scan. Generous enough that the unknown timezone of
+ * FCreateTime doesn't matter.
+ */
+const INVALID_GRACE_MS = 3 * 24 * 60 * 60 * 1000;
+
+/** Invalid, and has been for longer than the grace period (an unparseable add time counts as old). */
+function isConfirmedInvalid(item: TrackItem, now = Date.now()): boolean {
+  if (trackState(item) !== 'invalid') return false;
+  const added = Date.parse(String(item.FCreateTime ?? '').trim().replace(' ', 'T') + 'Z');
+  return Number.isNaN(added) || now - added >= INVALID_GRACE_MS;
+}
+
 export function trackState(item: TrackItem): 'invalid' | 'searching' | 'tracked' {
   if (item.FTrackStateType === 0) return 'invalid';
   if (item.FPackageState === undefined || item.FPackageState === null) return 'searching';
@@ -502,13 +522,20 @@ export async function sync17TrackBuyer(
       continue;
     }
 
-    // Main code of a package that needs no more tracking (delivered, or a Misc order): free the
-    // active slot. This includes codes 17TRACK can't track ("Not found"), which never report delivered.
-    const retired = requested.has(num) ? null : getPackageByTracking(num);
-    if (retired && (retired.status === 'delivered' || retired.isMisc)) {
+    const state = trackState(item);
+    const pkg = requested.has(num) ? null : getPackageByTracking(num);
+
+    // A Misc order whose code 17TRACK can track after all (e.g. the carrier scanned it): back to Active
+    if (pkg?.isMisc && pkg.status !== 'delivered' && state === 'tracked') {
+      setPackageMisc(pkg.id!, false);
+      requested.add(num);
+      console.log(`[17TRACK] ${num} is trackable now: moving back to Active`);
+    } else if (pkg && (pkg.status === 'delivered' || (pkg.isMisc && isConfirmedInvalid(item)))) {
+      // Needs no more tracking (delivered, or a confirmed-untrackable Misc order): free the active
+      // slot. This includes "Not found" codes, which never report delivered themselves.
       if (item.FTrackInfoId) {
         const id = String(item.FTrackInfoId);
-        await syncRemark(cookies, id, item.FRemark, formatRetiredRemark(retired));
+        await syncRemark(cookies, id, item.FRemark, formatRetiredRemark(pkg));
         await archive(cookies, id).catch(() => {
           // Non-critical: retried on the next sync
         });
@@ -516,11 +543,10 @@ export async function sync17TrackBuyer(
       continue;
     }
 
-    const state = trackState(item);
     if (state === 'invalid') {
-      // Only a package's primary number moves it; an old handover code going invalid must not
-      if (requested.has(num) && markMiscByTracking(num)) {
-        console.warn(`[17TRACK] 17TRACK cannot track ${num} (invalid, carrier not detected): moving to Misc`);
+      // Only a package's primary number moves it, and only once 17TRACK has had time to find it
+      if (requested.has(num) && isConfirmedInvalid(item) && markMiscByTracking(num)) {
+        console.warn(`[17TRACK] 17TRACK still cannot track ${num} (invalid, carrier not detected): moving to Misc`);
       }
       continue;
     }
@@ -710,7 +736,7 @@ export async function rehydrateFrom17Track(): Promise<{ rehydrated: number }> {
         if ((isArchived && !archivedMisc) || state === 'tracked') updatePackageFromCarrier(update);
       } else {
         insertFromCarrier(update, parseRemark(item.FRemark));
-        if (archivedMisc || (!isArchived && state === 'invalid')) markMiscByTracking(update.trackingNumber);
+        if (archivedMisc || (!isArchived && isConfirmedInvalid(item))) markMiscByTracking(update.trackingNumber);
         rehydrated++;
       }
     }

@@ -229,7 +229,7 @@ test('format17TrackRemark formats clean labels and enforces 200 character limit'
     merchant: 'MCHOSE',
     orderId: '102456',
   });
-  assert.strictEqual(r2, '[MCHOSE] #102456');
+  assert.strictEqual(r2, '[MCHOSE] {102456}');
 
   // Long text truncated to 200 chars
   const longText = 'A'.repeat(300);
@@ -540,7 +540,7 @@ test('sync labels and archives an earlier handover code instead of applying its 
   assert.strictEqual(pkg.trackingNumber, 'DR4631417236E');
   assert.strictEqual(pkg.status, 'shipped', 'the old code reporting "delivered" must not move the package');
   const remark = calls.find((c) => c.method === 'SetTrackRemark' && c.param.TrackInfoId === 'id-ap');
-  assert.strictEqual(remark?.param.Remark, '[AliExpress] DualShock board #3077428918307671 [moved to DR4631417236E]');
+  assert.strictEqual(remark?.param.Remark, '[AliExpress] DualShock board {3077428918307671} [moved to DR4631417236E]');
   assert.ok(calls.some((c) => c.method === 'SetTrackArchived' && c.param.TrackInfoIds[0] === 'id-ap'));
   assert.ok(!calls.some((c) => c.method === 'SetTrackArchived' && c.param.TrackInfoIds[0] === 'id-dr'));
 });
@@ -652,14 +652,14 @@ test('regular sync labels an already archived earlier code with "[moved to X]"',
   }
 
   const calls = mock17Track({
-    active: [{ FTrackInfoId: 'id-dr', FTrackNo: 'DR4631417236E', FRemark: '[AliExpress] DualShock board #3077428918307671', FTrackStateType: 2, FPackageState: 10 }],
+    active: [{ FTrackInfoId: 'id-dr', FTrackNo: 'DR4631417236E', FRemark: '[AliExpress] DualShock board {3077428918307671}', FTrackStateType: 2, FPackageState: 10 }],
     archived: [{ FTrackInfoId: 'id-ap', FTrackNo: 'AP00100104267837', FRemark: '[AliExpress] DualShock board', FPackageState: 40 }],
   });
 
   await syncCarrierStatuses();
 
   const remark = calls.find((c) => c.method === 'SetTrackRemark' && c.param.TrackInfoId === 'id-ap');
-  assert.strictEqual(remark?.param.Remark, '[AliExpress] DualShock board #3077428918307671 [moved to DR4631417236E]');
+  assert.strictEqual(remark?.param.Remark, '[AliExpress] DualShock board {3077428918307671} [moved to DR4631417236E]');
   assert.ok(!calls.some((c) => c.method === 'SetTrackRemark' && c.param.TrackInfoId === 'id-dr'), 'correct remark untouched');
   assert.strictEqual(getAllPackages()[0].status, 'shipped');
 });
@@ -755,9 +755,9 @@ test('rehydrate restores order IDs from remarks and merges codes of the same ord
   process.env.SEVENTEENTRACK_PASSWORD = 'password123';
   mock17Track({
     active: [
-      { FTrackInfoId: 'id-ap', FTrackNo: 'AP00100104267837', FRemark: '[AliExpress] DualShock board #3077428918307671', FTrackStateType: 2, FPackageState: 10, FLastEvent: JSON.stringify({ z: 'Export', a: '2026-10-28T10:00:00Z' }) },
-      { FTrackInfoId: 'id-dr', FTrackNo: 'DR4631417236E', FRemark: '[AliExpress] DualShock board #3077428918307671', FTrackStateType: 2, FPackageState: 10, FLastEvent: JSON.stringify({ z: 'Customs cleared', a: '2026-11-03T12:38:00Z' }) },
-      { FTrackInfoId: 'id-yt', FTrackNo: 'YT2630200704530542', FRemark: '[MCHOSE] L7 Mouse #MC#69229', FTrackStateType: 2, FPackageState: 10 },
+      { FTrackInfoId: 'id-ap', FTrackNo: 'AP00100104267837', FRemark: '[AliExpress] DualShock board {3077428918307671}', FTrackStateType: 2, FPackageState: 10, FLastEvent: JSON.stringify({ z: 'Export', a: '2026-10-28T10:00:00Z' }) },
+      { FTrackInfoId: 'id-dr', FTrackNo: 'DR4631417236E', FRemark: '[AliExpress] DualShock board {3077428918307671}', FTrackStateType: 2, FPackageState: 10, FLastEvent: JSON.stringify({ z: 'Customs cleared', a: '2026-11-03T12:38:00Z' }) },
+      { FTrackInfoId: 'id-yt', FTrackNo: 'YT2630200704530542', FRemark: '[MCHOSE] L7 Mouse {MC#69229}', FTrackStateType: 2, FPackageState: 10 },
     ],
     archived: [],
   });
@@ -779,8 +779,8 @@ test('rehydrate restores order IDs from remarks and merges codes of the same ord
 test('remarks: order number included, bare "[misc]" when nothing else is known, archived remarks kept current', async () => {
   process.env.SEVENTEENTRACK_EMAIL = 'user@test.com';
   process.env.SEVENTEENTRACK_PASSWORD = 'password123';
-  assert.strictEqual(format17TrackRemark({ merchant: 'AliExpress', itemSummary: 'Charger', orderId: '3077416781427671' }), '[AliExpress] Charger #3077416781427671');
-  assert.ok(format17TrackRemark({ merchant: 'Store', itemSummary: 'A'.repeat(300), orderId: '12345' }).endsWith('... #12345'));
+  assert.strictEqual(format17TrackRemark({ merchant: 'AliExpress', itemSummary: 'Charger', orderId: '3077416781427671' }), '[AliExpress] Charger {3077416781427671}');
+  assert.ok(format17TrackRemark({ merchant: 'Store', itemSummary: 'A'.repeat(300), orderId: '12345' }).endsWith('... {12345}'));
 
   const bare = insertFromCarrierForTest('4037864535', '2026-11-03T10:00:00Z');
   getDb().prepare("UPDATE packages SET is_misc = 1, merchant = NULL, item_summary = NULL, status = 'ordered' WHERE id = ?").run(bare);
@@ -801,7 +801,7 @@ test('remarks: order number included, bare "[misc]" when nothing else is known, 
 
   const remarkOf = (id: string) => calls.find((c) => c.method === 'SetTrackRemark' && c.param.TrackInfoId === id)?.param.Remark;
   assert.strictEqual(remarkOf('id-alza'), '[misc]');
-  assert.strictEqual(remarkOf('id-isic'), '[GTS Alive] ISIC card #118952', 'no longer [misc]: a cold start restores it as delivered');
+  assert.strictEqual(remarkOf('id-isic'), '[GTS Alive] ISIC card {118952}', 'no longer [misc]: a cold start restores it as delivered');
 });
 
 function insertFromCarrierForTest(trackingNumber: string, lastEventTimeIso: string): number {
@@ -821,4 +821,70 @@ beforeEach(async () => {
 afterEach(async () => {
   server?.closeAllConnections();
   await new Promise<void>((resolve) => server!.close(() => resolve()));
+});
+
+test('a new code 17TRACK lists as invalid gets a grace period; a Misc code that becomes trackable goes back to Active', async () => {
+  process.env.SEVENTEENTRACK_EMAIL = 'user@test.com';
+  process.env.SEVENTEENTRACK_PASSWORD = 'password123';
+  const fresh = reconcilePackage({
+    threadId: 'th-f', messageId: 'm-f', receivedAtIso: '2026-11-03T10:00:00Z',
+    shipment: { isShipping: true, trackingNumber: 'Z1234567890', merchant: 'Alza.cz', status: 'shipped' },
+  });
+  const old = reconcilePackage({
+    threadId: 'th-o', messageId: 'm-o', receivedAtIso: '2026-10-01T10:00:00Z',
+    shipment: { isShipping: true, trackingNumber: '420722207887', merchant: 'GTS Alive', status: 'shipped' },
+  });
+  const misc = reconcilePackage({
+    threadId: 'th-m', messageId: 'm-m', receivedAtIso: '2026-10-01T10:00:00Z',
+    shipment: { isShipping: true, trackingNumber: 'RR123456789CZ', merchant: 'Shop', status: 'shipped' },
+  });
+  getDb().prepare('UPDATE packages SET is_misc = 1 WHERE id = ?').run(misc.id!);
+
+  const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
+  const calls = mock17Track({
+    active: [
+      { FTrackInfoId: 'id-f', FTrackNo: 'Z1234567890', FTrackStateType: 0, FCreateTime: now },
+      { FTrackInfoId: 'id-o', FTrackNo: '420722207887', FTrackStateType: 0, FCreateTime: '2026-10-01 10:00:00' },
+      { FTrackInfoId: 'id-m', FTrackNo: 'RR123456789CZ', FTrackStateType: 2, FPackageState: 10, FCreateTime: '2026-10-01 10:00:00' },
+    ],
+    archived: [],
+  });
+
+  await syncCarrierStatuses();
+
+  assert.strictEqual(getPackageById(fresh.id!)!.isMisc, false, 'just added: 17TRACK may not have found it yet');
+  assert.strictEqual(getPackageById(old.id!)!.isMisc, true, 'invalid for days: untrackable');
+  assert.strictEqual(getPackageById(misc.id!)!.isMisc, false, 'trackable now: back to Active');
+  assert.strictEqual(getPackageById(misc.id!)!.status, 'shipped');
+  assert.ok(!calls.some((c) => c.method === 'SetTrackArchived' && ['id-f', 'id-m'].includes(c.param.TrackInfoIds[0])));
+});
+
+test('remarks round-trip through a cold start without mangling items, orders or merchants', async () => {
+  process.env.SEVENTEENTRACK_EMAIL = 'user@test.com';
+  process.env.SEVENTEENTRACK_PASSWORD = 'password123';
+  const cases = [
+    { merchant: 'MCHOSE', itemSummary: 'L7 Mouse', orderId: 'MC#69229' },
+    { merchant: 'Shop', itemSummary: 'USB cable #2', orderId: null },
+    { merchant: 'Shop', itemSummary: 'Gift set', orderId: 'ORD 77821' },
+    { merchant: 'A [EU] store', itemSummary: 'Lamp', orderId: '12345678' },
+    { merchant: null, itemSummary: 'Socks', orderId: '0720009032610192351' },
+  ];
+  mock17Track({
+    active: cases.map((c, i) => ({ FTrackInfoId: `id${i}`, FTrackNo: `TEST0000${i}X1`, FRemark: format17TrackRemark(c), FTrackStateType: 2, FPackageState: 10 })),
+    archived: [{ FTrackInfoId: 'legacy', FTrackNo: 'LEGACY00001', FRemark: '[MCHOSE] Order #102456', FPackageState: 40 }],
+  });
+
+  await rehydrateFrom17Track();
+
+  const byCode = Object.fromEntries(getAllPackages().map((p) => [p.trackingNumber, p]));
+  const got = (i: number) => {
+    const p = byCode[`TEST0000${i}X1`];
+    return { merchant: p.merchant, itemSummary: p.itemSummary, orderId: p.orderId };
+  };
+  assert.deepStrictEqual(got(0), { merchant: 'MCHOSE', itemSummary: 'L7 Mouse', orderId: 'MC#69229' });
+  assert.deepStrictEqual(got(1), { merchant: 'Shop', itemSummary: 'USB cable #2', orderId: null });
+  assert.deepStrictEqual(got(2), { merchant: 'Shop', itemSummary: 'Gift set', orderId: 'ORD 77821' });
+  assert.deepStrictEqual(got(3), { merchant: 'A (EU) store', itemSummary: 'Lamp', orderId: '12345678' });
+  assert.deepStrictEqual(got(4), { merchant: null, itemSummary: 'Socks', orderId: '0720009032610192351' });
+  assert.strictEqual(byCode['LEGACY00001'].orderId, '102456', 'old "Order #…" labels still parse');
 });

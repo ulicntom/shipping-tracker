@@ -145,7 +145,7 @@ async function main() {
   let extractedCount = 0;
   const uniqueTracking = new Map<string, { carrier: string | null; merchant: string | null; status: string; url: string | null }>();
 
-  const extracted = await extractEmails(emails);
+  const { extracted } = await extractEmails(emails);
 
   for (let i = 0; i < emails.length; i++) {
     const email = emails[i];

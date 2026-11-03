@@ -502,11 +502,12 @@ function compareActivity(a: PackageRow, b: PackageRow): number {
 
 /**
  * Merges `dups` into `target` (one parcel seen under several rows) and deletes them.
- * The main tracking code is chosen with choosePrimaryTracking; status, carrier and the carrier
+ * The main tracking code is `preferredPrimary` when given (an email named it as current), otherwise
+ * chosen with choosePrimaryTracking; status, carrier and the carrier
  * event history come from the row that owned that code, so a stale export-leg row (often archived
  * as delivered in 17TRACK) cannot overwrite the live parcel.
  */
-function mergeRows(target: PackageRow, dups: PackageRow[]): void {
+function mergeRows(target: PackageRow, dups: PackageRow[], preferredPrimary?: string): void {
   if (dups.length === 0) return;
   const rows = [target, ...dups];
   const byActivity = [...rows].sort(compareActivity);
@@ -514,7 +515,9 @@ function mergeRows(target: PackageRow, dups: PackageRow[]): void {
   for (const code of byActivity.flatMap(trackingCodesOf)) {
     if (!codes.some((c) => c.toUpperCase() === code.toUpperCase())) codes.push(code);
   }
-  const primary = choosePrimaryTracking(codes);
+  // An email that names a code as current beats recency
+  const preferred = preferredPrimary && codes.find((c) => c.toUpperCase() === preferredPrimary.toUpperCase());
+  const primary = preferred || choosePrimaryTracking(codes);
   const isPrimaryOwner = (r: PackageRow) => Boolean(primary && r.tracking_number?.trim().toUpperCase() === primary.toUpperCase());
   const owners = rows.filter(isPrimaryOwner);
   const owner = owners.find((r) => r.last_event_time_iso) ?? owners[0] ?? target;
@@ -565,7 +568,13 @@ function mergeRows(target: PackageRow, dups: PackageRow[]): void {
  * without an order). The email's `primary` code stays the main one: the email names it as current.
  */
 function adoptAlternates(id: number, primary: string, alternates: string[] | undefined): void {
-  const alts = (alternates ?? []).filter((a) => isValidTrackingNumber(a) && a.trim().toUpperCase() !== primary.toUpperCase());
+  const self = getRow(id)!;
+  const alts = (alternates ?? []).filter(
+    (a) =>
+      isValidTrackingNumber(a) &&
+      a.trim().toUpperCase() !== primary.toUpperCase() &&
+      a.trim().toLowerCase() !== (self.order_id ?? '').toLowerCase()
+  );
   if (alts.length === 0) return;
 
   for (const alt of alts) {
@@ -573,9 +582,13 @@ function adoptAlternates(id: number, primary: string, alternates: string[] | und
     const other = findByTracking(alt);
     if (!other) {
       updateRow(id, { alt_tracking_numbers: formatAltTracking([...parseAltTracking(row.alt_tracking_numbers), alt.trim()]) });
-    } else if (other.id !== id && isMerchantCompatible(other.merchant, row.merchant)) {
-      mergeRows(row, [other]);
+      continue;
     }
+    if (other.id === id) continue;
+    // A code already held by another order's package is not ours, whatever the extractor said
+    const conflictingOrder = row.order_id && other.order_id && !sameOrderId(row.order_id, other.order_id);
+    if (conflictingOrder || !isMerchantCompatible(other.merchant, row.merchant)) continue;
+    mergeRows(row, [other], primary);
   }
 
   const row = getRow(id)!;

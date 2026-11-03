@@ -150,3 +150,11 @@ test('a Gemini timeout is retried', async () => {
   assert.strictEqual(reconciled, 0, "Gemini's answer (not shipping) was used");
   assert.ok(isEmailProcessed('msg-ups'));
 });
+
+test('a Gemini outage never gives up on emails, however many syncs it lasts', async () => {
+  process.env.GEMINI_API_KEY = 'test-key';
+  // Non-retryable error: each sync's batch fails at once
+  globalThis.fetch = async () => new Response('quota exceeded', { status: 403 });
+  for (let sync = 0; sync < 3; sync++) await ingestEmails([upsEmail]);
+  assert.strictEqual(isEmailProcessed('msg-ups'), false, 'still pending, retried when Gemini is back');
+});

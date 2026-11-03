@@ -63,7 +63,7 @@ test('extractBatchWithGemini sends structured schema and normalizes the parsed r
     cleanBody: 'Your iPhone has left our facility via UPS.',
   };
 
-  const results = await extractBatchWithGemini([email], 'test-gemini-key');
+  const { results } = await extractBatchWithGemini([email], 'test-gemini-key');
   const result = results.get('msg-gemini')!.shipments[0];
 
   assert.ok(capturedUrl.includes('key=test-gemini-key'));
@@ -149,7 +149,7 @@ test('extractBatchWithGemini chunks emails, handles retry on 429, and returns ma
     },
   ];
 
-  const resultMap = await extractBatchWithGemini(emails, 'dummy-key');
+  const { results: resultMap } = await extractBatchWithGemini(emails, 'dummy-key');
   assert.strictEqual(callCount, 2); // 1 retry + 1 success
   assert.strictEqual(resultMap.size, 2);
 

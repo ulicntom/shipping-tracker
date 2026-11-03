@@ -81,31 +81,35 @@ function geminiKey(): string | undefined {
 }
 
 /**
- * Extracts shipments with Gemini (the only extractor). The map holds an entry for each email Gemini
- * answered (an empty array when it is not shipping); emails it couldn't answer are left out.
+ * Extracts shipments with Gemini (the only extractor). `extracted` holds an entry for each email
+ * Gemini answered (an empty array when it is not shipping); `failed` lists emails whose batch failed.
  */
-export async function extractEmails(emails: ParsedEmail[]): Promise<Map<string, ExtractedShipment[]>> {
+export async function extractEmails(
+  emails: ParsedEmail[]
+): Promise<{ extracted: Map<string, ExtractedShipment[]>; failed: Set<string> }> {
   const apiKey = geminiKey();
-  if (!apiKey || emails.length === 0) return new Map();
+  if (!apiKey || emails.length === 0) return { extracted: new Map(), failed: new Set() };
   console.log(`[SYNC] Extracting ${emails.length} emails with Gemini...`);
-  const results = await extractBatchWithGemini(emails, apiKey);
-  return new Map(
+  const { results, failed } = await extractBatchWithGemini(emails, apiKey);
+  const extracted = new Map(
     emails
       .filter((e) => results.has(e.gmailMessageId))
-      .map((e) => [e.gmailMessageId, selectShipments(e, results.get(e.gmailMessageId)!)])
+      .map((e) => [e.gmailMessageId, selectShipments(e, results.get(e.gmailMessageId)!)] as const)
   );
+  return { extracted, failed };
 }
 
 /**
  * Extracts and reconciles emails into package records. Answered emails are marked processed;
- * unanswered ones stay unprocessed so the next sync retries them, until MAX_EXTRACTION_ATTEMPTS.
+ * unanswered ones stay unprocessed so the next sync retries them. Emails in a failed Gemini batch
+ * are retried indefinitely; ones Gemini answered around are given up after MAX_EXTRACTION_ATTEMPTS.
  */
 export async function ingestEmails(emails: ParsedEmail[]): Promise<number> {
   if (emails.length > 0 && !geminiKey()) {
     console.warn('[SYNC] GEMINI_API_KEY is not set: emails are left unprocessed until it is.');
     return 0;
   }
-  const extracted = await extractEmails(emails);
+  const { extracted, failed } = await extractEmails(emails);
   let reconciled = 0;
   // Gmail lists newest first; apply emails in the order they happened so the newest code wins
   const chronological = [...emails].sort((a, b) => a.receivedAtIso.localeCompare(b.receivedAtIso));
@@ -113,6 +117,9 @@ export async function ingestEmails(emails: ParsedEmail[]): Promise<number> {
     try {
       const shipments = extracted.get(email.gmailMessageId);
       if (!shipments) {
+        // Gemini unreachable / over quota: just retry next sync, however long the outage lasts
+        if (failed.has(email.gmailMessageId)) continue;
+        // Gemini answered the batch but left this email out: give up after a few syncs
         const attempts = recordExtractionAttempt(email.gmailMessageId);
         if (attempts >= MAX_EXTRACTION_ATTEMPTS) {
           console.warn(`[SYNC] Gemini gave no answer for "${email.subject}" after ${attempts} syncs; skipping it.`);

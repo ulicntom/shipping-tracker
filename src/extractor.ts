@@ -117,6 +117,13 @@ async function callGemini(endpoint: string, requestBody: unknown): Promise<Batch
   }
 }
 
+export interface GeminiBatchOutcome {
+  /** One entry per email Gemini answered for, keyed by Gmail message ID. */
+  results: Map<string, BatchExtractionResult>;
+  /** Emails whose batch failed (after retries): Gemini never saw an answer for them. */
+  failed: Set<string>;
+}
+
 /**
  * Batched Gemini extraction: sends GEMINI_BATCH_SIZE emails per request, with pacing and 429/5xx backoff.
  * Returns one result per email that Gemini answered for, keyed by Gmail message ID.
@@ -124,12 +131,13 @@ async function callGemini(endpoint: string, requestBody: unknown): Promise<Batch
 export async function extractBatchWithGemini(
   emails: ParsedEmail[],
   apiKey = process.env.GEMINI_API_KEY
-): Promise<Map<string, BatchExtractionResult>> {
+): Promise<GeminiBatchOutcome> {
   if (!apiKey) {
     throw new Error('GEMINI_API_KEY is required for batch Gemini extraction');
   }
 
   const results = new Map<string, BatchExtractionResult>();
+  const failed = new Set<string>();
   const model = process.env.GEMINI_MODEL ?? 'gemini-3.5-flash';
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
 
@@ -166,6 +174,7 @@ export async function extractBatchWithGemini(
     } catch (err) {
       // These emails get no result: they stay unprocessed and are retried on the next sync
       console.warn(`[GEMINI] Batch of ${chunk.length} emails failed, retrying them next sync:`, err instanceof Error ? err.message : String(err));
+      chunk.forEach((e) => failed.add(e.gmailMessageId));
       continue;
     }
 
@@ -182,11 +191,13 @@ export async function extractBatchWithGemini(
           itemSummary: trimOrNull(s.itemSummary),
           latestLocation: trimOrNull(s.latestLocation),
           lastEventText: trimOrNull(s.lastEventText),
-          altTrackingNumbers: (s.altTrackingNumbers ?? []).map((t) => t.trim()).filter((t) => isValidTrackingNumber(t)),
+          altTrackingNumbers: (s.altTrackingNumbers ?? [])
+            .map((t) => t.trim())
+            .filter((t) => isValidTrackingNumber(t) && t.toLowerCase() !== (s.orderId ?? '').trim().toLowerCase()),
         })),
       });
     }
   }
 
-  return results;
+  return { results, failed };
 }

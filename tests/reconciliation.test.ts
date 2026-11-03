@@ -665,3 +665,38 @@ test('a known tracking code reported as the order ID updates that package instea
   assert.strictEqual(post.orderId, '0720009032610192351-3649415');
   assert.strictEqual(post.merchant, 'UNIQLO');
 });
+
+test('an alternate code the extractor attributes wrongly cannot merge another order', () => {
+  reconcilePackage({
+    threadId: 'a', messageId: 'a', receivedAtIso: '2026-10-01T00:00:00Z',
+    shipment: { isShipping: true, orderId: '3076342289097671', trackingNumber: 'AP00841861653304', merchant: 'AliExpress', status: 'shipped' },
+  });
+  reconcilePackage({
+    threadId: 'b', messageId: 'b', receivedAtIso: '2026-10-02T00:00:00Z',
+    shipment: {
+      isShipping: true, orderId: '3077416781427671', trackingNumber: 'LR296447985NL', merchant: 'AliExpress', status: 'shipped',
+      altTrackingNumbers: ['AP00841861653304', '3077416781427671'],
+    },
+  });
+  const all = getAllPackages();
+  assert.strictEqual(all.length, 2);
+  const baseus = all.find((p) => p.orderId === '3077416781427671')!;
+  assert.deepStrictEqual(baseus.altTrackingNumbers, [], 'neither the other order’s code nor its own order ID');
+});
+
+test('merging an orphan via an email alternate takes status from the code the email names', () => {
+  insertFromCarrier(
+    { trackingNumber: 'AP00100104267837', status: 'delivered', lastEventTimeIso: '2026-11-05T00:00:00Z' },
+    { merchant: 'AliExpress', itemSummary: 'x' }
+  );
+  const pkg = reconcilePackage({
+    threadId: 'c', messageId: 'c', receivedAtIso: '2026-11-03T00:00:00Z',
+    shipment: {
+      isShipping: true, orderId: '3077428918307671', trackingNumber: 'DR4631417236E', merchant: 'AliExpress', status: 'shipped',
+      altTrackingNumbers: ['AP00100104267837'],
+    },
+  });
+  assert.strictEqual(pkg.trackingNumber, 'DR4631417236E');
+  assert.strictEqual(pkg.status, 'shipped', 'the stale code’s "delivered" must not stick');
+  assert.strictEqual(getAllPackages().length, 1);
+});

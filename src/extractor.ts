@@ -284,6 +284,8 @@ ${email.cleanBody}`;
 export function extractWithRegex(email: ParsedEmail): ExtractedShipment {
   const fullText = `${email.subject}\n${email.sender}\n${email.cleanBody}`;
   const textLower = fullText.toLowerCase();
+  const senderLower = email.sender.toLowerCase();
+  const subjectLower = email.subject.toLowerCase();
 
   // 1. Carrier tracking numbers & Carrier detection
   let trackingNumber: string | null = null;
@@ -376,23 +378,60 @@ export function extractWithRegex(email: ParsedEmail): ExtractedShipment {
 
   // 2. Order ID
   let orderId: string | null = null;
+  const INVALID_ORDER_WORDS = new Set([
+    'number',
+    'details',
+    'summary',
+    'confirmation',
+    'status',
+    'update',
+    'shipped',
+    'delivered',
+    'package',
+    'shipment',
+    'information',
+  ]);
+
   const amazonOrderMatch = fullText.match(/\b([0-9]{3}-[0-9]{7}-[0-9]{7})\b/);
-  const genericOrderMatch = fullText.match(/(?:order\s*#?|objednávka\s*č?|objednavka\s*c?|order\s*number)[:\s#]*([A-Z0-9#-]{5,35})\b/i);
-  const aliOrderMatch = fullText.match(/(?:order\s*|objednávka\s*)([0-9]{15,18})/i);
+  // Match specific multi-word phrases first (e.g. "Order Number:", "Order ID:", "Objednávka č.")
+  const specificOrderMatch = fullText.match(
+    /(?:order\s*(?:number|id|code|no\.?|#)|objedn[aá]vk[ay]\s*(?:[čc]\.?|#|číslo|cislo))[:\s#]*([A-Z0-9][A-Z0-9_#-]{4,35})\b/i
+  );
+  // Generic single-word prefix fallback ("Order:", "Objednávka:")
+  const genericOrderMatch = fullText.match(
+    /(?:order|objedn[aá]vk[ay])[:\s#]+([A-Z0-9][A-Z0-9_#-]{4,35})\b/i
+  );
 
   if (amazonOrderMatch) {
     orderId = amazonOrderMatch[1];
-  } else if (aliOrderMatch) {
-    orderId = aliOrderMatch[1];
+  } else if (specificOrderMatch) {
+    const candidate = specificOrderMatch[1].replace(/^#/, '').trim();
+    if (!INVALID_ORDER_WORDS.has(candidate.toLowerCase())) {
+      orderId = candidate;
+    }
   } else if (genericOrderMatch) {
-    orderId = genericOrderMatch[1].replace(/^#/, '');
+    const candidate = genericOrderMatch[1].replace(/^#/, '').trim();
+    if (!INVALID_ORDER_WORDS.has(candidate.toLowerCase())) {
+      orderId = candidate;
+    }
+  }
+
+  // AliExpress-specific numeric order ID fallback
+  if (!orderId && (senderLower.includes('aliexpress') || textLower.includes('aliexpress'))) {
+    const aliOrderMatch = fullText.match(/(?:order\s*|objedn[aá]vk[ay]\s*)([0-9]{15,20})\b/i);
+    if (aliOrderMatch) {
+      orderId = aliOrderMatch[1];
+    }
   }
 
   // Fallback to order ID extracted from URL link data
   if (!orderId) {
     const linkOrderMatch = fullText.match(/(?:\[Extracted Link Data\].*?Order ID:\s*|Order ID:\s*)([a-zA-Z0-9_-]{5,35})/i);
     if (linkOrderMatch) {
-      orderId = linkOrderMatch[1];
+      const candidate = linkOrderMatch[1].trim();
+      if (!INVALID_ORDER_WORDS.has(candidate.toLowerCase())) {
+        orderId = candidate;
+      }
     }
   }
 
@@ -406,8 +445,6 @@ export function extractWithRegex(email: ParsedEmail): ExtractedShipment {
 
   // 3. Merchant detection
   let merchant: string | null = null;
-  const senderLower = email.sender.toLowerCase();
-  const subjectLower = email.subject.toLowerCase();
 
   if (senderLower.includes('amazon') || subjectLower.includes('amazon')) {
     merchant = 'Amazon';

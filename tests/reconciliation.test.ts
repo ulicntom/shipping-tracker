@@ -1,6 +1,7 @@
 import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert';
-import { initDb, closeDb, reconcilePackage, getAllPackages } from '../src/db.ts';
+import { initDb, closeDb, reconcilePackage, getAllPackages, deduplicateExistingPackages, getDb } from '../src/db.ts';
+import { extractWithRegex } from '../src/extractor.ts';
 
 beforeEach(() => {
   initDb(':memory:');
@@ -282,4 +283,67 @@ test('reconcilePackage does not conflate different orders sharing the same threa
   assert.strictEqual(order1.trackingNumber, 'AP00841861653304');
   assert.strictEqual(order2.orderId, '3077416781427671');
   assert.strictEqual(order2.trackingNumber, 'LR296447985NL');
+});
+
+test('extractWithRegex extracts full Uniqlo order IDs without truncation or Number keyword', () => {
+  const confirmation = extractWithRegex({
+    gmailMessageId: 'msg-u1',
+    threadId: 'th-u1',
+    receivedAtIso: '2026-10-19T23:51:33.000Z',
+    subject: 'Thank you for your UNIQLO purchase!',
+    sender: 'Uniqlo <noreply-eu@uniqlo.eu>',
+    cleanBody: 'Order Number: 0720009032610192351-3649415\nEstimated Delivery Date: 23/10/2026',
+  });
+  assert.strictEqual(confirmation.orderId, '0720009032610192351-3649415');
+  assert.notStrictEqual(confirmation.orderId, 'Number');
+
+  const delivery = extractWithRegex({
+    gmailMessageId: 'msg-u2',
+    threadId: 'th-u2',
+    receivedAtIso: '2026-10-23T14:45:31.000Z',
+    subject: 'Your order has been delivered',
+    sender: 'UNIQLO <noreply-eu@uniqlo.eu>',
+    cleanBody: 'Your order 0720009032610192351-3649415 has been delivered.',
+  });
+  assert.strictEqual(delivery.orderId, '0720009032610192351-3649415');
+  assert.notStrictEqual(delivery.orderId, '072000903261019235', 'Must not truncate at 18 digits');
+});
+
+test('deduplicateExistingPackages merges duplicate packages sharing tracking number or prefix order IDs', () => {
+  const db = getDb();
+
+  // Row 1: 17TRACK cloud import (has tracking, no order ID)
+  db.prepare(`
+    INSERT INTO packages (tracking_number, merchant, status, status_rank, item_summary)
+    VALUES ('CE471904212DE', 'UNIQLO', 'delivered', 4, '2x Colorful Socks, 1x Half-Zip Pullover')
+  `).run();
+
+  // Row 2: Legacy delivery email with truncated order ID
+  db.prepare(`
+    INSERT INTO packages (order_id, merchant, status, status_rank, item_summary)
+    VALUES ('072000903261019235', 'UNIQLO', 'delivered', 4, 'Your order has been delivered')
+  `).run();
+
+  // Row 3: Older bugged entry with invalid "Number" order ID
+  db.prepare(`
+    INSERT INTO packages (order_id, merchant, status, status_rank, item_summary)
+    VALUES ('Number', 'UNIQLO', 'delivered', 4, 'Thank you for your UNIQLO purchase!')
+  `).run();
+
+  // Before deduplication: 3 rows
+  assert.strictEqual(getAllPackages().length, 3);
+
+  // Link row 2 with true order ID
+  db.prepare(`UPDATE packages SET order_id = '0720009032610192351-3649415' WHERE order_id = '072000903261019235'`).run();
+
+  const res = deduplicateExistingPackages();
+  assert.ok(res.merged >= 2, 'Must merge both duplicate rows');
+
+  // After deduplication: exactly 1 coherent package
+  const all = getAllPackages();
+  assert.strictEqual(all.length, 1);
+  assert.strictEqual(all[0].trackingNumber, 'CE471904212DE');
+  assert.strictEqual(all[0].orderId, '0720009032610192351-3649415');
+  assert.strictEqual(all[0].merchant, 'UNIQLO');
+  assert.strictEqual(all[0].status, 'delivered');
 });

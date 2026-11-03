@@ -819,9 +819,13 @@ if (isDirectExecution) {
 
   // If newly initialized or empty database on cold start, rehydrate from 17TRACK cloud account
   if (getAllPackages().length === 0) {
-    rehydrateFrom17Track().catch((err) => {
-      console.warn('[INIT] 17TRACK rehydration skipped:', err instanceof Error ? err.message : String(err));
-    });
+    rehydrateFrom17Track()
+      .then(() => {
+        deduplicateExistingPackages();
+      })
+      .catch((err) => {
+        console.warn('[INIT] 17TRACK rehydration skipped:', err instanceof Error ? err.message : String(err));
+      });
   }
 
   const port = Number(process.env.PORT) || 3000;

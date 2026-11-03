@@ -207,30 +207,151 @@ interface RawPackageRow {
   events_json?: string | null;
 }
 
+const INVALID_TRACKING_SET = new Set([
+  'n/a',
+  'na',
+  'none',
+  'null',
+  'undefined',
+  'unknown',
+  'no',
+  'tbd',
+  'pending',
+  '-',
+  '--',
+  'false',
+  'true',
+  'number',
+  'details',
+  'order',
+  'tracking',
+  'package',
+  'shipment',
+  'item',
+  'items',
+  'delivery',
+  'standard',
+  'express',
+  'courier',
+]);
+
+export function isValidTrackingNumber(track?: string | null): boolean {
+  if (!track || typeof track !== 'string') return false;
+  const clean = track.trim();
+  if (clean.length < 5 || clean.length > 40) return false;
+  if (INVALID_TRACKING_SET.has(clean.toLowerCase())) return false;
+  // Must contain at least one digit
+  if (!/[0-9]/.test(clean)) return false;
+  // Disallow phrases with multiple words / spaces
+  if (clean.split(/\s+/).length > 2) return false;
+  return true;
+}
+
+const INVALID_ORDER_SET = new Set([
+  'number',
+  'details',
+  'summary',
+  'confirmation',
+  'status',
+  'update',
+  'shipped',
+  'delivered',
+  'package',
+  'shipment',
+  'information',
+  'n/a',
+  'na',
+  'none',
+  'null',
+  'undefined',
+  'unknown',
+  '-',
+  '--',
+  'false',
+  'true',
+]);
+
+export function isValidOrderId(orderId?: string | null): boolean {
+  if (!orderId || typeof orderId !== 'string') return false;
+  const clean = orderId.trim();
+  if (clean.length < 5 || clean.length > 50) return false;
+  if (INVALID_ORDER_SET.has(clean.toLowerCase())) return false;
+  if (!/[0-9a-zA-Z]/.test(clean)) return false;
+  if (clean.split(/\s+/).length > 2) return false;
+  return true;
+}
+
 export function parseAltTracking(val?: string | null): string[] {
   if (!val) return [];
   try {
     const parsed = JSON.parse(val);
-    if (Array.isArray(parsed)) return Array.from(new Set(parsed.map(String).filter(Boolean)));
+    if (Array.isArray(parsed)) {
+      return Array.from(new Set(parsed.map(String).map((s) => s.trim()).filter((s) => isValidTrackingNumber(s))));
+    }
   } catch {}
-  return Array.from(new Set(val.split(',').map((s) => s.trim()).filter(Boolean)));
+  return Array.from(new Set(val.split(',').map((s) => s.trim()).filter((s) => isValidTrackingNumber(s))));
 }
 
 export function formatAltTracking(list: string[]): string | null {
-  const unique = Array.from(new Set(list.map((s) => s.trim()).filter(Boolean)));
+  const unique = Array.from(new Set(list.map((s) => s.trim()).filter((s) => isValidTrackingNumber(s))));
   return unique.length > 0 ? JSON.stringify(unique) : null;
+}
+
+const KNOWN_RETAILERS: Record<string, string> = {
+  aliexpress: 'aliexpress',
+  alza: 'alza',
+  'alza.cz': 'alza',
+  uniqlo: 'uniqlo',
+  mchose: 'mchose',
+  amazon: 'amazon',
+  ebay: 'ebay',
+  apple: 'apple',
+  czc: 'czc',
+  'czc.cz': 'czc',
+  bestbuy: 'bestbuy',
+  'best buy': 'bestbuy',
+  walmart: 'walmart',
+  target: 'target',
+  ikea: 'ikea',
+  zalando: 'zalando',
+  'gts alive': 'gts alive',
+  isic: 'gts alive',
+  temu: 'temu',
+  shein: 'shein',
+  allegro: 'allegro',
+};
+
+function normalizeMerchantFamily(m?: string | null): string | null {
+  if (!m) return null;
+  const s = m.trim().toLowerCase().replace(/[\._-]/g, ' ');
+  for (const [key, family] of Object.entries(KNOWN_RETAILERS)) {
+    if (s === key || s.includes(key)) {
+      return family;
+    }
+  }
+  return s;
 }
 
 export function isMerchantCompatible(m1?: string | null, m2?: string | null): boolean {
   if (!m1 || !m2) return true;
-  const s1 = m1.trim().toLowerCase();
-  const s2 = m2.trim().toLowerCase();
-  if (s1 === s2) return true;
-  if (s1.includes(s2) || s2.includes(s1)) return true;
+  const f1 = normalizeMerchantFamily(m1);
+  const f2 = normalizeMerchantFamily(m2);
+  if (!f1 || !f2) return true;
+  if (f1 === f2) return true;
+
+  // If both are known distinct retail store families: definitely INCOMPATIBLE!
+  const knownFamilies = new Set(Object.values(KNOWN_RETAILERS));
+  if (knownFamilies.has(f1) && knownFamilies.has(f2) && f1 !== f2) {
+    return false;
+  }
+
+  // Couriers are carriers, not retail stores
   const couriers = [
     'česká pošta',
     'ceska posta',
     'czech post',
+    'balíkovna',
+    'balikovna',
     'dhl',
     'gls',
     'ppl',
@@ -241,9 +362,26 @@ export function isMerchantCompatible(m1?: string | null, m2?: string | null): bo
     'yunexpress',
     'cainiao',
     'postnl',
+    'packeta',
+    'zasilkovna',
+    'zásilkovna',
     'carrier',
+    'postal',
   ];
-  if (couriers.includes(s1) || couriers.includes(s2)) return true;
+  const isCourier1 = couriers.some((c) => f1.includes(c));
+  const isCourier2 = couriers.some((c) => f2.includes(c));
+
+  // If one is a known retailer and the other is a known courier:
+  // They are distinct entities and should NOT match by merchant!
+  if ((knownFamilies.has(f1) && isCourier2) || (knownFamilies.has(f2) && isCourier1)) {
+    return false;
+  }
+
+  // If one string contains the other and length >= 4:
+  if (f1.length >= 4 && f2.length >= 4 && (f1.includes(f2) || f2.includes(f1))) {
+    return true;
+  }
+
   return false;
 }
 
@@ -287,34 +425,42 @@ export function reconcilePackage(input: ReconcileInput): PackageRecord {
   const db = getDb();
   const { threadId, messageId, shipment, receivedAtIso } = input;
 
+  const validTracking = isValidTrackingNumber(shipment.trackingNumber)
+    ? shipment.trackingNumber!.trim()
+    : null;
+  const validOrderId = isValidOrderId(shipment.orderId)
+    ? shipment.orderId!.trim()
+    : null;
+
   let matchByTracking: RawPackageRow | undefined;
   let matchByOrder: RawPackageRow | undefined;
   let matchByThread: RawPackageRow | undefined;
 
   // 1. Try finding by tracking number (primary or in alt_tracking_numbers)
-  if (shipment.trackingNumber && shipment.trackingNumber.trim().length > 0) {
-    const track = shipment.trackingNumber.trim();
+  if (validTracking) {
     matchByTracking = db
       .prepare(`
         SELECT * FROM packages 
         WHERE tracking_number = ? 
-           OR (alt_tracking_numbers IS NOT NULL AND alt_tracking_numbers LIKE '%' || ? || '%')
+           OR (alt_tracking_numbers IS NOT NULL AND (
+             alt_tracking_numbers = ?
+             OR alt_tracking_numbers LIKE '%"' || ? || '"%'
+           ))
         LIMIT 1
       `)
-      .get(track, track) as RawPackageRow | undefined;
+      .get(validTracking, validTracking, validTracking) as RawPackageRow | undefined;
   }
 
   // 2. Try finding by merchant + order_id (case-insensitive)
-  if (shipment.orderId && shipment.orderId.trim().length >= 5) {
-    const oId = shipment.orderId.trim();
+  if (validOrderId) {
     const candidates = db
       .prepare(`SELECT * FROM packages WHERE LOWER(order_id) = LOWER(?)`)
-      .all(oId) as unknown as RawPackageRow[];
+      .all(validOrderId) as unknown as RawPackageRow[];
 
     matchByOrder = candidates.find((c) => isMerchantCompatible(c.merchant, shipment.merchant));
 
     // Prefix match fallback if an older record had a truncated order ID (length >= 15)
-    if (!matchByOrder && oId.length >= 15) {
+    if (!matchByOrder && validOrderId.length >= 15) {
       const prefixCandidates = db
         .prepare(`
           SELECT * FROM packages 
@@ -322,142 +468,198 @@ export function reconcilePackage(input: ReconcileInput): PackageRecord {
             AND (order_id LIKE ? || '%' OR ? LIKE order_id || '%')
             AND LENGTH(order_id) >= 15
         `)
-        .all(oId, oId) as unknown as RawPackageRow[];
+        .all(validOrderId, validOrderId) as unknown as RawPackageRow[];
       matchByOrder = prefixCandidates.find((c) => isMerchantCompatible(c.merchant, shipment.merchant));
     }
   }
 
   // 3. Try finding by thread_id
   if (threadId && threadId.trim().length > 0) {
-    const threadCandidate = db.prepare('SELECT * FROM packages WHERE thread_id = ? LIMIT 1').get(threadId.trim()) as
-      | RawPackageRow
-      | undefined;
-    if (threadCandidate) {
-      // Do not match by thread if both have order IDs and they conflict
-      const candOrderId = threadCandidate.order_id?.trim().toLowerCase();
-      const inOrderId = shipment.orderId?.trim().toLowerCase();
-      if (!candOrderId || !inOrderId || candOrderId === inOrderId) {
-        matchByThread = threadCandidate;
+    const threadCandidates = db
+      .prepare('SELECT * FROM packages WHERE thread_id = ?')
+      .all(threadId.trim()) as unknown as RawPackageRow[];
+    for (const cand of threadCandidates) {
+      if (!isMerchantCompatible(cand.merchant, shipment.merchant)) continue;
+      const candOrderId = cand.order_id?.trim().toLowerCase();
+      const inOrderId = validOrderId?.toLowerCase();
+      if (candOrderId && inOrderId && candOrderId !== inOrderId) continue;
+      const candTrack = isValidTrackingNumber(cand.tracking_number) ? cand.tracking_number!.trim().toUpperCase() : null;
+      const inTrack = validTracking ? validTracking.toUpperCase() : null;
+      if (candTrack && inTrack && candTrack !== inTrack) {
+        const candAlts = parseAltTracking(cand.alt_tracking_numbers).map((t) => t.toUpperCase());
+        if (!candAlts.includes(inTrack)) continue;
       }
+      matchByThread = cand;
+      break;
     }
   }
 
   const incomingRank = STATUS_RANKS[shipment.status] ?? 1;
 
-  // CASE A: Dual Match across different records -> MERGE THEM!
+  // CASE A: Dual Match across different records -> MERGE THEM IF COMPATIBLE!
   if (matchByTracking && matchByOrder && matchByTracking.id !== matchByOrder.id) {
     const target = matchByTracking;
     const duplicate = matchByOrder;
 
-    // Combine tracking numbers
-    const allTracks = new Set<string>([
-      ...parseAltTracking(target.alt_tracking_numbers),
-      ...parseAltTracking(duplicate.alt_tracking_numbers),
-    ]);
-    if (target.tracking_number) allTracks.add(target.tracking_number);
-    if (duplicate.tracking_number) allTracks.add(duplicate.tracking_number);
-    if (shipment.trackingNumber) allTracks.add(shipment.trackingNumber.trim());
+    const merchantsCompatible =
+      isMerchantCompatible(target.merchant, duplicate.merchant) &&
+      isMerchantCompatible(target.merchant, shipment.merchant) &&
+      isMerchantCompatible(duplicate.merchant, shipment.merchant);
 
-    // Best primary tracking number (target's or incoming)
-    const primaryTracking = shipment.trackingNumber?.trim() || target.tracking_number || duplicate.tracking_number;
-    allTracks.delete(primaryTracking || '');
-    const altTrackingJson = formatAltTracking(Array.from(allTracks));
+    const ordersCompatible =
+      !target.order_id ||
+      !duplicate.order_id ||
+      target.order_id.toLowerCase() === duplicate.order_id.toLowerCase() ||
+      (Math.min(target.order_id.length, duplicate.order_id.length) >= 15 &&
+        (target.order_id.toLowerCase().startsWith(duplicate.order_id.toLowerCase()) ||
+          duplicate.order_id.toLowerCase().startsWith(target.order_id.toLowerCase())));
 
-    // Combine metadata
-    const orderId = shipment.orderId?.trim() || target.order_id || duplicate.order_id;
-    const carrier = shipment.carrier?.trim() || target.carrier || duplicate.carrier;
-    
-    // Prefer clean retailer merchant over courier name
-    const couriers = ['česká pošta', 'ceska posta', 'czech post', 'dhl', 'gls', 'ppl', 'dpd', 'ups', 'usps'];
-    let merchant = target.merchant || duplicate.merchant || shipment.merchant?.trim();
-    if (merchant && couriers.includes(merchant.toLowerCase())) {
-      const otherMerchant = duplicate.merchant || shipment.merchant?.trim() || target.merchant;
-      if (otherMerchant && !couriers.includes(otherMerchant.toLowerCase())) {
-        merchant = otherMerchant;
+    const targetTrack = isValidTrackingNumber(target.tracking_number) ? target.tracking_number!.trim().toUpperCase() : null;
+    const dupTrack = isValidTrackingNumber(duplicate.tracking_number) ? duplicate.tracking_number!.trim().toUpperCase() : null;
+    const trackingCompatible =
+      !targetTrack ||
+      !dupTrack ||
+      targetTrack === dupTrack ||
+      parseAltTracking(target.alt_tracking_numbers).map((t) => t.toUpperCase()).includes(dupTrack) ||
+      parseAltTracking(duplicate.alt_tracking_numbers).map((t) => t.toUpperCase()).includes(targetTrack);
+
+    if (merchantsCompatible && ordersCompatible && trackingCompatible) {
+      // Safe to merge
+      const allTracks = new Set<string>([
+        ...parseAltTracking(target.alt_tracking_numbers),
+        ...parseAltTracking(duplicate.alt_tracking_numbers),
+      ]);
+      if (isValidTrackingNumber(target.tracking_number)) allTracks.add(target.tracking_number!.trim());
+      if (isValidTrackingNumber(duplicate.tracking_number)) allTracks.add(duplicate.tracking_number!.trim());
+      if (validTracking) allTracks.add(validTracking);
+
+      const trackCandidates = [
+        validTracking,
+        target.tracking_number,
+        duplicate.tracking_number,
+      ].filter((t): t is string => isValidTrackingNumber(t));
+      const primaryTracking = trackCandidates[0] || Array.from(allTracks)[0] || null;
+      if (primaryTracking) allTracks.delete(primaryTracking);
+      const altTrackingJson = formatAltTracking(Array.from(allTracks));
+
+      // Combine metadata
+      let orderId = validOrderId || target.order_id || duplicate.order_id;
+      if (!isValidOrderId(orderId)) orderId = null;
+
+      const carrier = shipment.carrier?.trim() || target.carrier || duplicate.carrier;
+
+      // Prefer clean retailer merchant over courier name
+      const couriers = [
+        'česká pošta',
+        'ceska posta',
+        'czech post',
+        'balíkovna',
+        'balikovna',
+        'dhl',
+        'gls',
+        'ppl',
+        'dpd',
+        'ups',
+        'usps',
+        'fedex',
+        'yunexpress',
+        'cainiao',
+        'postnl',
+        'carrier',
+        'postal',
+      ];
+      let merchant = target.merchant || duplicate.merchant || shipment.merchant?.trim();
+      if (merchant && couriers.some((c) => merchant!.toLowerCase().includes(c))) {
+        const otherMerchant = duplicate.merchant || shipment.merchant?.trim() || target.merchant;
+        if (otherMerchant && !couriers.some((c) => otherMerchant.toLowerCase().includes(c))) {
+          merchant = otherMerchant;
+        }
       }
+
+      // Longest item summary
+      const summaries = [target.item_summary, duplicate.item_summary, shipment.itemSummary?.trim()].filter(Boolean) as string[];
+      summaries.sort((a, b) => b.length - a.length);
+      const itemSummary = summaries[0] || null;
+
+      const maxRank = Math.max(target.status_rank, duplicate.status_rank, incomingRank);
+      const finalStatus =
+        maxRank === target.status_rank
+          ? target.status
+          : maxRank === duplicate.status_rank
+            ? duplicate.status
+            : shipment.status;
+
+      const location = shipment.latestLocation?.trim() || target.latest_location || duplicate.latest_location;
+      const lastEvent = shipment.lastEventText?.trim() || target.last_event_text || duplicate.last_event_text;
+      const orderedAtIso = target.ordered_at_iso || duplicate.ordered_at_iso || (shipment.status === 'ordered' ? receivedAtIso : null);
+
+      // Delete duplicate record
+      db.prepare('DELETE FROM packages WHERE id = ?').run(duplicate.id);
+
+      // Update target record
+      db.prepare(`
+        UPDATE packages SET
+          last_gmail_message_id = ?,
+          order_id = ?,
+          tracking_number = ?,
+          alt_tracking_numbers = ?,
+          carrier = ?,
+          merchant = ?,
+          item_summary = ?,
+          status = ?,
+          status_rank = ?,
+          latest_location = ?,
+          last_event_text = ?,
+          ordered_at_iso = ?,
+          updated_at_iso = ?
+        WHERE id = ?
+      `).run(
+        messageId,
+        orderId || null,
+        primaryTracking || null,
+        altTrackingJson || null,
+        carrier || null,
+        merchant || null,
+        itemSummary || null,
+        finalStatus,
+        maxRank,
+        location || null,
+        lastEvent || null,
+        orderedAtIso || null,
+        receivedAtIso,
+        target.id
+      );
+
+      const updatedRow = db.prepare('SELECT * FROM packages WHERE id = ?').get(target.id) as unknown as RawPackageRow;
+      return mapRowToPackage(updatedRow);
     }
-
-    // Longest item summary
-    const summaries = [target.item_summary, duplicate.item_summary, shipment.itemSummary?.trim()].filter(Boolean) as string[];
-    summaries.sort((a, b) => b.length - a.length);
-    const itemSummary = summaries[0] || null;
-
-    const maxRank = Math.max(target.status_rank, duplicate.status_rank, incomingRank);
-    const finalStatus =
-      maxRank === target.status_rank
-        ? target.status
-        : maxRank === duplicate.status_rank
-          ? duplicate.status
-          : shipment.status;
-
-    const location = shipment.latestLocation?.trim() || target.latest_location || duplicate.latest_location;
-    const lastEvent = shipment.lastEventText?.trim() || target.last_event_text || duplicate.last_event_text;
-    const orderedAtIso = target.ordered_at_iso || duplicate.ordered_at_iso || (shipment.status === 'ordered' ? receivedAtIso : null);
-
-    // Delete duplicate record
-    db.prepare('DELETE FROM packages WHERE id = ?').run(duplicate.id);
-
-    // Update target record
-    db.prepare(`
-      UPDATE packages SET
-        last_gmail_message_id = ?,
-        order_id = ?,
-        tracking_number = ?,
-        alt_tracking_numbers = ?,
-        carrier = ?,
-        merchant = ?,
-        item_summary = ?,
-        status = ?,
-        status_rank = ?,
-        latest_location = ?,
-        last_event_text = ?,
-        ordered_at_iso = ?,
-        updated_at_iso = ?
-      WHERE id = ?
-    `).run(
-      messageId,
-      orderId || null,
-      primaryTracking || null,
-      altTrackingJson || null,
-      carrier || null,
-      merchant || null,
-      itemSummary || null,
-      finalStatus,
-      maxRank,
-      location || null,
-      lastEvent || null,
-      orderedAtIso || null,
-      receivedAtIso,
-      target.id
-    );
-
-    const updatedRow = db.prepare('SELECT * FROM packages WHERE id = ?').get(target.id) as unknown as RawPackageRow;
-    return mapRowToPackage(updatedRow);
   }
 
   // CASE B: Single Match (by tracking, order, or thread)
-  const existing = matchByTracking || matchByOrder || matchByThread;
+  const existing =
+    (matchByTracking && isMerchantCompatible(matchByTracking.merchant, shipment.merchant) ? matchByTracking : undefined) ||
+    (matchByOrder && isMerchantCompatible(matchByOrder.merchant, shipment.merchant) ? matchByOrder : undefined) ||
+    matchByTracking ||
+    matchByOrder ||
+    matchByThread;
 
   if (existing) {
     // Check for carrier handover (tracking number assignment or change)
-    let updatedTracking = existing.tracking_number;
+    let updatedTracking = isValidTrackingNumber(existing.tracking_number) ? existing.tracking_number : null;
     const altTracks = new Set<string>(parseAltTracking(existing.alt_tracking_numbers));
 
-    if (shipment.trackingNumber && shipment.trackingNumber.trim().length > 0) {
-      const newTrack = shipment.trackingNumber.trim();
-      if (existing.tracking_number && existing.tracking_number !== newTrack) {
-        // Handover: archive previous tracking number to alt_tracking_numbers
-        altTracks.add(existing.tracking_number);
-        updatedTracking = newTrack;
-      } else if (!existing.tracking_number) {
-        updatedTracking = newTrack;
+    if (validTracking) {
+      if (updatedTracking && updatedTracking !== validTracking) {
+        altTracks.add(updatedTracking);
+        updatedTracking = validTracking;
+      } else if (!updatedTracking) {
+        updatedTracking = validTracking;
       }
     }
     const altTrackingJson = formatAltTracking(Array.from(altTracks));
 
-    const updatedOrderId = shipment.orderId && shipment.orderId.trim().length > 0
-      ? shipment.orderId.trim()
-      : existing.order_id;
+    let updatedOrderId = validOrderId || existing.order_id;
+    if (!isValidOrderId(updatedOrderId)) updatedOrderId = null;
 
     const updatedCarrier = shipment.carrier && shipment.carrier.trim().length > 0
       ? shipment.carrier.trim()
@@ -519,8 +721,8 @@ export function reconcilePackage(input: ReconcileInput): PackageRecord {
   }
 
   // CASE C: Insert brand new package
-  // Guard against phantom packages with no tracking number, no order ID, and no merchant
-  if (!shipment.trackingNumber?.trim() && !shipment.orderId?.trim() && !shipment.merchant?.trim()) {
+  // Guard against phantom packages with no valid tracking number, no valid order ID, and no merchant
+  if (!validTracking && !validOrderId && !shipment.merchant?.trim()) {
     return {
       threadId,
       lastGmailMessageId: messageId,
@@ -552,8 +754,8 @@ export function reconcilePackage(input: ReconcileInput): PackageRecord {
   `).run(
     threadId,
     messageId,
-    shipment.orderId || null,
-    shipment.trackingNumber || null,
+    validOrderId || null,
+    validTracking || null,
     null,
     shipment.carrier || null,
     shipment.merchant || null,
@@ -576,11 +778,15 @@ function mergeTwoRows(target: RawPackageRow, dup: RawPackageRow): void {
     ...parseAltTracking(target.alt_tracking_numbers),
     ...parseAltTracking(dup.alt_tracking_numbers),
   ]);
-  if (target.tracking_number) allTracks.add(target.tracking_number);
-  if (dup.tracking_number) allTracks.add(dup.tracking_number);
+  if (isValidTrackingNumber(target.tracking_number)) allTracks.add(target.tracking_number!.trim());
+  if (isValidTrackingNumber(dup.tracking_number)) allTracks.add(dup.tracking_number!.trim());
 
-  const primaryTracking = target.tracking_number || dup.tracking_number;
-  allTracks.delete(primaryTracking || '');
+  const primaryTracking =
+    (isValidTrackingNumber(target.tracking_number) ? target.tracking_number!.trim() : null) ||
+    (isValidTrackingNumber(dup.tracking_number) ? dup.tracking_number!.trim() : null) ||
+    Array.from(allTracks)[0] ||
+    null;
+  if (primaryTracking) allTracks.delete(primaryTracking);
   const altTrackingJson = formatAltTracking(Array.from(allTracks));
 
   const summaries = [target.item_summary, dup.item_summary].filter(Boolean) as string[];
@@ -590,23 +796,38 @@ function mergeTwoRows(target: RawPackageRow, dup: RawPackageRow): void {
   const maxRank = Math.max(target.status_rank, dup.status_rank);
   const finalStatus = maxRank === target.status_rank ? target.status : dup.status;
   const carrier = target.carrier || dup.carrier;
-  const couriers = ['česká pošta', 'ceska posta', 'czech post', 'dhl', 'gls', 'ppl', 'dpd', 'ups', 'usps'];
+  const couriers = [
+    'česká pošta',
+    'ceska posta',
+    'czech post',
+    'balíkovna',
+    'balikovna',
+    'dhl',
+    'gls',
+    'ppl',
+    'dpd',
+    'ups',
+    'usps',
+    'fedex',
+    'yunexpress',
+    'cainiao',
+    'postnl',
+    'carrier',
+    'postal',
+  ];
   let merchant = target.merchant || dup.merchant;
-  if (merchant && couriers.includes(merchant.toLowerCase())) {
+  if (merchant && couriers.some((c) => merchant!.toLowerCase().includes(c))) {
     const other = dup.merchant || target.merchant;
-    if (other && !couriers.includes(other.toLowerCase())) {
+    if (other && !couriers.some((c) => other.toLowerCase().includes(c))) {
       merchant = other;
     }
   }
 
-  // Pick best order ID: longer order ID preferred, avoid invalid words like 'number'
-  const isInvalid = (val?: string | null) =>
-    !val || /^(number|details|summary|confirmation|status|update|package|information)$/i.test(val.trim());
   let orderId = target.order_id;
-  if (isInvalid(orderId) || (dup.order_id && !isInvalid(dup.order_id) && dup.order_id.length > (orderId?.length || 0))) {
+  if (!isValidOrderId(orderId) || (dup.order_id && isValidOrderId(dup.order_id) && dup.order_id.length > (orderId?.length || 0))) {
     orderId = dup.order_id;
   }
-  if (isInvalid(orderId)) {
+  if (!isValidOrderId(orderId)) {
     orderId = null;
   }
 
@@ -674,15 +895,22 @@ export function deduplicateExistingPackages(): { merged: number } {
   db.prepare(`
     UPDATE packages 
     SET order_id = NULL 
-    WHERE LOWER(order_id) IN ('number', 'details', 'summary', 'confirmation', 'status', 'update', 'package', 'shipment', 'information')
+    WHERE LOWER(order_id) IN ('number', 'details', 'summary', 'confirmation', 'status', 'update', 'package', 'shipment', 'information', 'n/a', 'na', 'none', 'null', 'undefined', 'unknown', '-')
+  `).run();
+
+  // Clean up invalid phantom tracking numbers
+  db.prepare(`
+    UPDATE packages 
+    SET tracking_number = NULL 
+    WHERE LOWER(tracking_number) IN ('n/a', 'na', 'none', 'null', 'undefined', 'unknown', 'no', 'tbd', 'pending', '-', '--', 'false', 'true', 'number', 'details', 'order', 'tracking', 'package', 'shipment')
   `).run();
 
   // 1. Deduplicate by tracking_number (any packages sharing the exact same tracking code)
-  const byTracking = new Map<string, RawPackageRow[]>();
   const rows1 = db.prepare('SELECT * FROM packages ORDER BY id ASC').all() as unknown as RawPackageRow[];
+  const byTracking = new Map<string, RawPackageRow[]>();
   for (const r of rows1) {
-    if (r.tracking_number && r.tracking_number.trim().length >= 5) {
-      const key = r.tracking_number.trim().toUpperCase();
+    if (isValidTrackingNumber(r.tracking_number)) {
+      const key = r.tracking_number!.trim().toUpperCase();
       if (!byTracking.has(key)) byTracking.set(key, []);
       byTracking.get(key)!.push(r);
     }
@@ -697,6 +925,11 @@ export function deduplicateExistingPackages(): { merged: number } {
     });
     const target = group[0];
     for (const dup of group.slice(1)) {
+      if (!isMerchantCompatible(target.merchant, dup.merchant)) continue;
+      const tOrder = target.order_id?.trim().toLowerCase();
+      const dOrder = dup.order_id?.trim().toLowerCase();
+      if (tOrder && dOrder && tOrder !== dOrder) continue;
+
       mergeTwoRows(target, dup);
       mergedCount++;
     }
@@ -706,8 +939,8 @@ export function deduplicateExistingPackages(): { merged: number } {
   const rows2 = db.prepare('SELECT * FROM packages ORDER BY id ASC').all() as unknown as RawPackageRow[];
   const byOrder = new Map<string, RawPackageRow[]>();
   for (const r of rows2) {
-    if (r.order_id && r.order_id.trim().length >= 5) {
-      const raw = r.order_id.trim().toLowerCase();
+    if (isValidOrderId(r.order_id)) {
+      const raw = r.order_id!.trim().toLowerCase();
       let key = raw;
       for (const existingKey of byOrder.keys()) {
         if (
@@ -732,46 +965,23 @@ export function deduplicateExistingPackages(): { merged: number } {
     });
     const target = group[0];
     for (const dup of group.slice(1)) {
-      if (isMerchantCompatible(target.merchant, dup.merchant)) {
-        mergeTwoRows(target, dup);
-        mergedCount++;
-      }
-    }
-  }
+      if (!isMerchantCompatible(target.merchant, dup.merchant)) continue;
 
-  // 3. Deduplicate orphan merchant rows (e.g. status-only delivery notification for same merchant with tracking package)
-  const rows3 = db.prepare('SELECT * FROM packages ORDER BY id ASC').all() as unknown as RawPackageRow[];
-  const byMerchant = new Map<string, RawPackageRow[]>();
-  const couriers = ['česká pošta', 'ceska posta', 'czech post', 'dhl', 'gls', 'ppl', 'dpd', 'ups', 'usps'];
-  for (const r of rows3) {
-    if (r.merchant && r.merchant.trim().length >= 3) {
-      const key = r.merchant.trim().toLowerCase();
-      if (couriers.includes(key)) continue;
-      if (!byMerchant.has(key)) byMerchant.set(key, []);
-      byMerchant.get(key)!.push(r);
-    }
-  }
-
-  for (const [, group] of byMerchant.entries()) {
-    if (group.length <= 1) continue;
-    const withTracking = group.filter((r) => r.tracking_number && r.tracking_number.trim().length > 0);
-    const withoutTracking = group.filter((r) => !r.tracking_number || r.tracking_number.trim().length === 0);
-    if (withTracking.length === 1 && withoutTracking.length > 0) {
-      const target = withTracking[0];
-      for (const dup of withoutTracking) {
-        const tOrder = target.order_id?.trim().toLowerCase();
-        const dOrder = dup.order_id?.trim().toLowerCase();
-        if (
-          !tOrder ||
-          !dOrder ||
-          tOrder === dOrder ||
-          tOrder.startsWith(dOrder) ||
-          dOrder.startsWith(tOrder)
-        ) {
-          mergeTwoRows(target, dup);
-          mergedCount++;
+      // DO NOT MERGE if both records have distinct valid tracking numbers!
+      // (They are separate shipments for the same multi-package order)
+      const tTrack = isValidTrackingNumber(target.tracking_number) ? target.tracking_number!.trim().toUpperCase() : null;
+      const dTrack = isValidTrackingNumber(dup.tracking_number) ? dup.tracking_number!.trim().toUpperCase() : null;
+      if (tTrack && dTrack && tTrack !== dTrack) {
+        const tAlts = parseAltTracking(target.alt_tracking_numbers).map((t) => t.toUpperCase());
+        const dAlts = parseAltTracking(dup.alt_tracking_numbers).map((t) => t.toUpperCase());
+        if (!tAlts.includes(dTrack) && !dAlts.includes(tTrack)) {
+          // Distinct tracking numbers -> keep as separate packages!
+          continue;
         }
       }
+
+      mergeTwoRows(target, dup);
+      mergedCount++;
     }
   }
 

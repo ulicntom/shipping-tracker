@@ -5,7 +5,7 @@ import type {
   OAuthTokens,
   ParsedEmail,
 } from './types.ts';
-import { getTokens, isEmailProcessed, markEmailProcessed, saveTokens } from './db.ts';
+import { getTokens, isEmailProcessed, markEmailProcessed, saveTokens, isValidTrackingNumber, isValidOrderId } from './db.ts';
 
 /**
  * Validates and retrieves an active OAuth2 access token.
@@ -134,8 +134,8 @@ export function extractUrlIdentifiers(html: string): {
     const tMatch = url.match(/(?:trackingNumber|parcelNumbers|piececode|tracking_number|trackingNo|trackNumber)=([a-zA-Z0-9]{6,35})/i);
 
     if (oMatch || tMatch) {
-      const oId = oMatch ? oMatch[1] : undefined;
-      const tNum = tMatch ? tMatch[1] : undefined;
+      const oId = oMatch && isValidOrderId(oMatch[1]) ? oMatch[1] : undefined;
+      const tNum = tMatch && isValidTrackingNumber(tMatch[1]) && tMatch[1] !== oId ? tMatch[1] : undefined;
       if (oId) orderIds.add(oId);
       if (tNum) trackingNumbers.add(tNum);
       if (oId || tNum) {
@@ -154,12 +154,12 @@ export function extractUrlIdentifiers(html: string): {
     try {
       const decoded = Buffer.from(m[1], 'base64').toString('utf-8');
       const subOId = decoded.match(/(?:orderid|order_id)=([a-zA-Z0-9_-]{5,35})/i);
-      if (subOId && subOId[1]) orderIds.add(subOId[1]);
       const subTrack = decoded.match(/(?:tracking|parcelNumbers|piececode)=([a-zA-Z0-9]{6,35})/i);
-      if (subTrack && subTrack[1]) trackingNumbers.add(subTrack[1]);
-      if (subOId || subTrack) {
-        const oId = subOId ? subOId[1] : undefined;
-        const tNum = subTrack ? subTrack[1] : undefined;
+      const oId = subOId && subOId[1] && isValidOrderId(subOId[1]) ? subOId[1] : undefined;
+      const tNum = subTrack && subTrack[1] && isValidTrackingNumber(subTrack[1]) && subTrack[1] !== oId ? subTrack[1] : undefined;
+      if (oId) orderIds.add(oId);
+      if (tNum) trackingNumbers.add(tNum);
+      if (oId || tNum) {
         const exists = pairs.some((p) => p.orderId === oId && p.trackingNumber === tNum);
         if (!exists) {
           pairs.push({ orderId: oId, trackingNumber: tNum });

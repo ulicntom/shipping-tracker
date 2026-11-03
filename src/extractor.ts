@@ -1,5 +1,6 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { BatchExtractionResult, ExtractedShipment, PackageStatus, ParsedEmail } from './types.ts';
+import { isValidTrackingNumber, isValidOrderId } from './db.ts';
 
 const MIN_GEMINI_INTERVAL_MS = 4_200;
 let lastGeminiCallMs = 0;
@@ -134,17 +135,24 @@ export async function extractBatchWithGemini(
     }
 
     for (const item of parsedChunk) {
-      const normalizedShipments: ExtractedShipment[] = (item.shipments || []).map((s) => ({
-        isShipping: Boolean(item.isShipping),
-        orderId: s.orderId?.trim() ? s.orderId.trim() : null,
-        trackingNumber: s.trackingNumber?.trim() ? s.trackingNumber.trim() : null,
-        carrier: s.carrier?.trim() ? s.carrier.trim() : null,
-        merchant: s.merchant?.trim() ? s.merchant.trim() : null,
-        itemSummary: s.itemSummary?.trim() ? s.itemSummary.trim() : null,
-        status: (s.status as PackageStatus) || 'ordered',
-        latestLocation: s.latestLocation?.trim() ? s.latestLocation.trim() : null,
-        lastEventText: s.lastEventText?.trim() ? s.lastEventText.trim() : null,
-      }));
+      const normalizedShipments: ExtractedShipment[] = (item.shipments || []).map((s) => {
+        let t = s.trackingNumber?.trim() || null;
+        let o = s.orderId?.trim() || null;
+        if (!isValidTrackingNumber(t)) t = null;
+        if (!isValidOrderId(o)) o = null;
+        if (t && o && t === o) t = null;
+        return {
+          isShipping: Boolean(item.isShipping),
+          orderId: o,
+          trackingNumber: t,
+          carrier: s.carrier?.trim() ? s.carrier.trim() : null,
+          merchant: s.merchant?.trim() ? s.merchant.trim() : null,
+          itemSummary: s.itemSummary?.trim() ? s.itemSummary.trim() : null,
+          status: (s.status as PackageStatus) || 'ordered',
+          latestLocation: s.latestLocation?.trim() ? s.latestLocation.trim() : null,
+          lastEventText: s.lastEventText?.trim() ? s.lastEventText.trim() : null,
+        };
+      });
 
       results.set(item.gmailMessageId, {
         gmailMessageId: item.gmailMessageId,
@@ -263,10 +271,16 @@ ${email.cleanBody}`;
     lastEventText?: string;
   };
 
+  let t = parsed.trackingNumber ? parsed.trackingNumber.trim() : null;
+  let o = parsed.orderId ? parsed.orderId.trim() : null;
+  if (!isValidTrackingNumber(t)) t = null;
+  if (!isValidOrderId(o)) o = null;
+  if (t && o && t === o) t = null;
+
   return {
     isShipping: Boolean(parsed.isShipping),
-    orderId: parsed.orderId ? parsed.orderId.trim() : null,
-    trackingNumber: parsed.trackingNumber ? parsed.trackingNumber.trim() : null,
+    orderId: o,
+    trackingNumber: t,
     carrier: parsed.carrier ? parsed.carrier.trim() : null,
     merchant: parsed.merchant ? parsed.merchant.trim() : null,
     itemSummary: parsed.itemSummary ? parsed.itemSummary.trim() : null,
@@ -305,7 +319,7 @@ export function extractWithRegex(email: ParsedEmail): ExtractedShipment {
   const fedexMatch = fullText.match(/\b([0-9]{12}|[0-9]{15}|[0-9]{20})\b/);
   const pplMatch = fullText.match(/\b([0-9]{11})\b/);
   const dpdMatch = fullText.match(/\b([0-9]{14})\b/);
-  const glsMatch = fullText.match(/\b([0-9]{11,12})\b/);
+  const glsMatch = fullText.match(/\b([0-9]{10,12})\b/);
   const dhlMatch = fullText.match(/\b([0-9]{10})\b/);
 
   if (upsMatch) {
@@ -328,6 +342,10 @@ export function extractWithRegex(email: ParsedEmail): ExtractedShipment {
       carrier = 'DHL Paket / Česká pošta';
     } else if (trackingNumber.endsWith('NL')) {
       carrier = 'PostNL';
+    } else if (textLower.includes('ppl') || textLower.includes('ppl.cz')) {
+      carrier = 'PPL';
+    } else if (textLower.includes('gls') || senderLower.includes('gls')) {
+      carrier = 'GLS';
     } else if (email.sender.toLowerCase().includes('aliexpress')) {
       carrier = 'AliExpress Shipping';
     } else {
@@ -365,7 +383,7 @@ export function extractWithRegex(email: ParsedEmail): ExtractedShipment {
   } else if (dpdMatch && textLower.includes('dpd')) {
     trackingNumber = dpdMatch[1];
     carrier = 'DPD';
-  } else if (glsMatch && textLower.includes('gls')) {
+  } else if (glsMatch && (textLower.includes('gls') || senderLower.includes('gls'))) {
     trackingNumber = glsMatch[1];
     carrier = 'GLS';
   } else if (urlParamMatch && urlParamMatch[1].length >= 9) {
@@ -461,7 +479,11 @@ export function extractWithRegex(email: ParsedEmail): ExtractedShipment {
     merchant = 'Apple';
   } else if (senderLower.includes('aliexpress') || subjectLower.includes('aliexpress')) {
     merchant = 'AliExpress';
-  } else if (senderLower.includes('alza') || subjectLower.includes('alza') || textLower.includes('alza')) {
+  } else if (
+    senderLower.includes('alza') ||
+    subjectLower.includes('alza') ||
+    textLower.replace(/alzabox/gi, '').includes('alza')
+  ) {
     merchant = 'Alza';
   } else if (senderLower.includes('czc') || subjectLower.includes('czc') || textLower.includes('czc')) {
     merchant = 'CZC';
@@ -475,6 +497,14 @@ export function extractWithRegex(email: ParsedEmail): ExtractedShipment {
     merchant = 'Target';
   } else if (carrier) {
     merchant = carrier;
+  }
+
+  // Extract true retailer if courier email mentions "balík od [Odesílatel]" or "balík [kód] od [Odesílatel]"
+  const courierOdMatch = fullText.match(
+    /(?:balík|zásilka|balicek|zasilka)\s+(?:[0-9A-Za-z_-]+\s+)?od\s+([A-Za-z0-9\.\s&-]{2,35}?)(?:\s+(?:je připraven|byl|byla|bude|vám)|\n|$)/i
+  );
+  if (courierOdMatch && (!merchant || carrier === merchant)) {
+    merchant = courierOdMatch[1].trim();
   }
 
   // 4. Status detection (with multilingual Czech support)
@@ -533,6 +563,27 @@ export function extractWithRegex(email: ParsedEmail): ExtractedShipment {
     }
   }
 
+  // Exclude non-shipping invoices, receipts, and billing notifications
+  const isInvoiceOrReceipt =
+    !trackingNumber &&
+    /\b(invoice|faktura|daňový doklad|danovy doklad|payment receipt|potvrzení platby|potvrzeni platby|platba kartou)\b/i.test(
+      email.subject
+    );
+
+  if (isInvoiceOrReceipt) {
+    return {
+      isShipping: false,
+      orderId: null,
+      trackingNumber: null,
+      carrier: null,
+      merchant: null,
+      itemSummary: null,
+      status: 'ordered',
+      latestLocation: null,
+      lastEventText: null,
+    };
+  }
+
   // Exclude account verification, welcome messages, OTPs, and password resets
   const isAccountNotice =
     !trackingNumber &&
@@ -554,6 +605,12 @@ export function extractWithRegex(email: ParsedEmail): ExtractedShipment {
     (trackingNumber || (orderId && merchant) || (hasShippingContext && (trackingNumber || orderId || merchant)))
   );
 
+  let cleanTracking = isValidTrackingNumber(trackingNumber) ? trackingNumber : null;
+  let cleanOrder = isValidOrderId(orderId) ? orderId : null;
+  if (cleanTracking && cleanOrder && cleanTracking === cleanOrder) {
+    cleanTracking = null;
+  }
+
   let lastEventText: string | null = null;
   if (textLower.includes('alzabox')) {
     if (status === 'delivered') lastEventText = 'Doručeno do AlzaBoxu';
@@ -573,8 +630,8 @@ export function extractWithRegex(email: ParsedEmail): ExtractedShipment {
 
   return {
     isShipping,
-    orderId,
-    trackingNumber,
+    orderId: cleanOrder,
+    trackingNumber: cleanTracking,
     carrier,
     merchant,
     itemSummary,
@@ -660,10 +717,16 @@ export function extractShipmentsWithRegex(email: ParsedEmail): ExtractedShipment
         }
       }
 
+      let cleanTrack = isValidTrackingNumber(tracking) ? tracking : null;
+      let cleanOrder = isValidOrderId(orderId) ? orderId : null;
+      if (cleanTrack && cleanOrder && cleanTrack === cleanOrder) {
+        cleanTrack = null;
+      }
+
       results.push({
         isShipping: true,
-        orderId,
-        trackingNumber: tracking,
+        orderId: cleanOrder,
+        trackingNumber: cleanTrack,
         carrier,
         merchant: base.merchant || (/aliexpress/i.test(email.sender + email.cleanBody) ? 'AliExpress' : null),
         itemSummary: itemTitle || base.itemSummary,

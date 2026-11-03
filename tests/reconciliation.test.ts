@@ -312,29 +312,26 @@ test('extractWithRegex extracts full Uniqlo order IDs without truncation or Numb
 test('deduplicateExistingPackages merges duplicate packages sharing tracking number or prefix order IDs', () => {
   const db = getDb();
 
-  // Row 1: 17TRACK cloud import (has tracking, no order ID)
+  // Row 1: Shipping confirmation with tracking and truncated 19-digit prefix order ID
   db.prepare(`
-    INSERT INTO packages (tracking_number, merchant, status, status_rank, item_summary)
-    VALUES ('CE471904212DE', 'UNIQLO', 'delivered', 4, '2x Colorful Socks, 1x Half-Zip Pullover')
+    INSERT INTO packages (tracking_number, order_id, merchant, status, status_rank, item_summary)
+    VALUES ('CE471904212DE', '0720009032610192351', 'UNIQLO', 'out_for_delivery', 3, '2x Colorful Socks, 1x Half-Zip Pullover')
   `).run();
 
-  // Row 2: Legacy delivery email with truncated order ID
+  // Row 2: Delivery email with full order ID but no tracking
   db.prepare(`
     INSERT INTO packages (order_id, merchant, status, status_rank, item_summary)
-    VALUES ('072000903261019235', 'UNIQLO', 'delivered', 4, 'Your order has been delivered')
+    VALUES ('0720009032610192351-3649415', 'UNIQLO', 'delivered', 4, 'Your order has been delivered')
   `).run();
 
-  // Row 3: Older bugged entry with invalid "Number" order ID
+  // Row 3: Legacy email with earlier 18-digit truncated order ID
   db.prepare(`
     INSERT INTO packages (order_id, merchant, status, status_rank, item_summary)
-    VALUES ('Number', 'UNIQLO', 'delivered', 4, 'Thank you for your UNIQLO purchase!')
+    VALUES ('072000903261019235', 'UNIQLO', 'shipped', 2, 'Thank you for your UNIQLO purchase!')
   `).run();
 
   // Before deduplication: 3 rows
   assert.strictEqual(getAllPackages().length, 3);
-
-  // Link row 2 with true order ID
-  db.prepare(`UPDATE packages SET order_id = '0720009032610192351-3649415' WHERE order_id = '072000903261019235'`).run();
 
   const res = deduplicateExistingPackages();
   assert.ok(res.merged >= 2, 'Must merge both duplicate rows');
@@ -346,4 +343,229 @@ test('deduplicateExistingPackages merges duplicate packages sharing tracking num
   assert.strictEqual(all[0].orderId, '0720009032610192351-3649415');
   assert.strictEqual(all[0].merchant, 'UNIQLO');
   assert.strictEqual(all[0].status, 'delivered');
+});
+
+test('reconciliation maintains strict multi-merchant isolation and never merges unrelated packages', () => {
+  // 1. AliExpress Baseus charger
+  const baseus = reconcilePackage({
+    threadId: 'th-baseus',
+    messageId: 'msg-baseus-1',
+    receivedAtIso: '2026-10-20T10:00:00.000Z',
+    shipment: {
+      isShipping: true,
+      orderId: '3077416781427671',
+      trackingNumber: 'LR296447985NL',
+      carrier: 'PostNL',
+      merchant: 'AliExpress',
+      itemSummary: 'Mini Charger Baseus 100W',
+      status: 'shipped',
+    },
+  });
+
+  // 2. AliExpress DualShock USB board
+  const dualshock = reconcilePackage({
+    threadId: 'th-dualshock',
+    messageId: 'msg-dualshock-1',
+    receivedAtIso: '2026-10-21T11:00:00.000Z',
+    shipment: {
+      isShipping: true,
+      orderId: '3077428918307671',
+      trackingNumber: 'AP00100104770983',
+      carrier: 'AliExpress',
+      merchant: 'AliExpress',
+      itemSummary: '1-10PC For DualShock 4 USB Type C Ch...',
+      status: 'shipped',
+    },
+  });
+
+  // 3. AliExpress Diamond stone
+  const diamond = reconcilePackage({
+    threadId: 'th-diamond',
+    messageId: 'msg-diamond-1',
+    receivedAtIso: '2026-10-22T08:00:00.000Z',
+    shipment: {
+      isShipping: true,
+      orderId: '3076342289097671',
+      trackingNumber: 'AP00841861653304',
+      carrier: 'AliExpress',
+      merchant: 'AliExpress',
+      itemSummary: 'Diamond Stone No Base Bar',
+      status: 'delivered',
+    },
+  });
+
+  // 4. MCHOSE mouse
+  const mchose = reconcilePackage({
+    threadId: 'th-mchose',
+    messageId: 'msg-mchose-1',
+    receivedAtIso: '2026-10-23T14:00:00.000Z',
+    shipment: {
+      isShipping: true,
+      orderId: 'MC#69229',
+      trackingNumber: 'YT2630200704530542',
+      carrier: 'YunExpress',
+      merchant: 'MCHOSE',
+      itemSummary: 'Order MC#69229 confirmed',
+      status: 'shipped',
+    },
+  });
+
+  // 5. Uniqlo order confirmation + DHL shipment
+  reconcilePackage({
+    threadId: 'th-uniqlo-order',
+    messageId: 'msg-uniqlo-1',
+    receivedAtIso: '2026-10-19T23:51:33.000Z',
+    shipment: {
+      isShipping: true,
+      orderId: '0720009032610192351-3649415',
+      merchant: 'UNIQLO',
+      itemSummary: '2x Colorful Socks, 1x Half-Zip Pullover',
+      status: 'ordered',
+    },
+  });
+
+  const uniqloShipped = reconcilePackage({
+    threadId: 'th-uniqlo-ship',
+    messageId: 'msg-uniqlo-2',
+    receivedAtIso: '2026-10-21T09:00:00.000Z',
+    shipment: {
+      isShipping: true,
+      orderId: '0720009032610192351-3649415',
+      trackingNumber: 'CE471904212DE',
+      carrier: 'DHL Paket / Česká pošta',
+      merchant: 'UNIQLO',
+      itemSummary: 'Your UNIQLO Europe Ltd Arvato SE shipment is on its way',
+      status: 'out_for_delivery',
+    },
+  });
+
+  // 6. Alza LED bulb
+  const alza = reconcilePackage({
+    threadId: 'th-alza',
+    messageId: 'msg-alza-1',
+    receivedAtIso: '2026-11-02T02:32:00.000Z',
+    shipment: {
+      isShipping: true,
+      orderId: '1066044082',
+      trackingNumber: '4037864535',
+      carrier: 'Alza',
+      merchant: 'Alza.cz',
+      itemSummary: '1x LED žárovka Tesla',
+      status: 'delivered',
+    },
+  });
+
+  // 7. GTS Alive package via GLS to AlzaBox
+  const gts = reconcilePackage({
+    threadId: 'th-gls',
+    messageId: 'msg-gls-1',
+    receivedAtIso: '2026-10-21T10:35:00.000Z',
+    shipment: {
+      isShipping: true,
+      trackingNumber: '5043324665',
+      carrier: 'GLS',
+      merchant: 'GTS Alive s.r.o.',
+      itemSummary: 'balík od GTS Alive s.r.o.',
+      status: 'delivered',
+    },
+  });
+
+  // 8. Bogus delivery status update with "N/A" tracking number attempting to match Baseus
+  const bogusUpdate = reconcilePackage({
+    threadId: 'th-bogus',
+    messageId: 'msg-bogus-1',
+    receivedAtIso: '2026-11-03T13:38:00.000Z',
+    shipment: {
+      isShipping: true,
+      trackingNumber: 'N/A', // LLM returned placeholder
+      orderId: '3077416781427671',
+      carrier: 'AliExpress',
+      merchant: 'AliExpress',
+      itemSummary: 'Mini Charger Baseus 100W',
+      status: 'exception',
+      lastEventText: 'Import customs clearance complete',
+      latestLocation: 'LIEGE, AVALON, BE',
+    },
+  });
+
+  // Run retroactive deduplication
+  deduplicateExistingPackages();
+
+  const all = getAllPackages();
+
+  // Exactly 7 packages should exist: 3 AliExpress, 1 MCHOSE, 1 Uniqlo, 1 Alza, 1 GTS Alive
+  assert.strictEqual(all.length, 7, `Expected 7 isolated packages, got ${all.length}`);
+
+  // Baseus package verification:
+  const baseusInDb = all.find((p) => p.orderId === '3077416781427671');
+  assert.ok(baseusInDb, 'Baseus package must exist');
+  assert.strictEqual(baseusInDb.trackingNumber, 'LR296447985NL', 'Primary tracking must NOT become N/A');
+  assert.strictEqual(baseusInDb.status, 'exception', 'Status updated without overwriting tracking number');
+  assert.strictEqual(baseusInDb.latestLocation, 'LIEGE, AVALON, BE');
+
+  // Verify altTrackingNumbers does NOT contain Uniqlo (CE471904212DE), MCHOSE (YT2630200704530542), or order numbers
+  const baseusAlts = baseusInDb.altTrackingNumbers || [];
+  assert.ok(!baseusAlts.includes('CE471904212DE'), 'Baseus must not contain Uniqlo tracking number');
+  assert.ok(!baseusAlts.includes('YT2630200704530542'), 'Baseus must not contain MCHOSE tracking number');
+  assert.ok(!baseusAlts.includes('0720009032610192351-3649415'), 'Baseus must not contain Uniqlo order number');
+  assert.ok(!baseusAlts.includes('N/A'), 'Baseus must not contain N/A');
+
+  // Uniqlo package verification:
+  const uniqloInDb = all.find((p) => p.merchant === 'UNIQLO');
+  assert.ok(uniqloInDb, 'Uniqlo package must exist');
+  assert.strictEqual(uniqloInDb.trackingNumber, 'CE471904212DE');
+  assert.strictEqual(uniqloInDb.orderId, '0720009032610192351-3649415');
+
+  // MCHOSE package verification:
+  const mchoseInDb = all.find((p) => p.merchant === 'MCHOSE');
+  assert.ok(mchoseInDb, 'MCHOSE package must exist');
+  assert.strictEqual(mchoseInDb.trackingNumber, 'YT2630200704530542');
+  assert.strictEqual(mchoseInDb.orderId, 'MC#69229');
+
+  // GTS Alive package verification:
+  const gtsInDb = all.find((p) => p.trackingNumber === '5043324665');
+  assert.ok(gtsInDb, 'GTS Alive package must exist');
+  assert.strictEqual(gtsInDb.merchant, 'GTS Alive s.r.o.');
+});
+
+test('extractWithRegex rejects non-shipping invoices and billing emails', () => {
+  const invoice = extractWithRegex({
+    gmailMessageId: 'msg-inv-1',
+    threadId: 'th-inv-1',
+    receivedAtIso: '2026-10-20T10:00:00.000Z',
+    subject: 'Your invoice is here for order 0720009032610192351-3649415',
+    sender: 'Uniqlo <noreply-eu@uniqlo.eu>',
+    cleanBody: 'Here is your invoice. Delivery address: Main Street 12. Delivery charge: €4.95.',
+  });
+
+  assert.strictEqual(invoice.isShipping, false, 'Non-shipping invoice must be marked isShipping=false');
+
+  const faktura = extractWithRegex({
+    gmailMessageId: 'msg-fak-1',
+    threadId: 'th-fak-1',
+    receivedAtIso: '2026-10-21T10:00:00.000Z',
+    subject: 'Faktura k objednávce 1066044082',
+    sender: 'Alza <obchod@alza.cz>',
+    cleanBody: 'Zasíláme vám daňový doklad k objednávce 1066044082. Děkujeme za nákup.',
+  });
+
+  assert.strictEqual(faktura.isShipping, false, 'Faktura without tracking must be marked isShipping=false');
+});
+
+test('extractWithRegex extracts true sender from courier delivery email without confusing with AlzaBox', () => {
+  const glsEmail = extractWithRegex({
+    gmailMessageId: 'msg-gls-alzabox',
+    threadId: 'th-gls-alzabox',
+    receivedAtIso: '2026-10-21T10:35:00.000Z',
+    subject: 'GLS - Váš balík od GTS Alive s.r.o. je připraven k vyzvednutí',
+    sender: 'GLS Czech Republic <noreply@gls-czech.com>',
+    cleanBody: 'Váš balík 5043324665 od GTS Alive s.r.o. je připraven k vyzvednutí v AlzaBoxu.',
+  });
+
+  assert.strictEqual(glsEmail.isShipping, true);
+  assert.strictEqual(glsEmail.trackingNumber, '5043324665');
+  assert.strictEqual(glsEmail.carrier, 'GLS');
+  assert.strictEqual(glsEmail.merchant, 'GTS Alive s.r.o.');
+  assert.notStrictEqual(glsEmail.merchant, 'Alza');
+  assert.strictEqual(glsEmail.status, 'out_for_delivery');
 });

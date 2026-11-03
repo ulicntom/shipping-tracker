@@ -10,7 +10,13 @@ import {
   saveTokens,
 } from './db.ts';
 import { getValidAccessToken, fetchUnreadShippingEmails } from './gmail.ts';
-import { extractShipment, extractShipments, getCarrierTrackingUrl } from './extractor.ts';
+import {
+  extractShipment,
+  extractShipments,
+  extractShipmentsWithRegex,
+  extractBatchWithGemini,
+  getCarrierTrackingUrl,
+} from './extractor.ts';
 import { syncCarrierStatuses, importDbPackagesTo17Track, rehydrateFrom17Track } from './carrier.ts';
 import type { PackageRecord, PackageStatus, TrackingCheckpoint } from './types.ts';
 
@@ -44,27 +50,64 @@ export async function syncPipeline(): Promise<{
 
     console.log(`[SYNC] Found ${emails.length} new unprocessed shipping emails.`);
     let reconciledCount = 0;
+    const apiKey = process.env.GEMINI_API_KEY?.trim();
 
-    for (const email of emails) {
+    if (apiKey && emails.length > 0) {
+      console.log(`[SYNC] Batch extracting ${emails.length} emails with Gemini...`);
+      let batchResults = new Map<string, any>();
       try {
-        const shipments = await extractShipments(email);
+        batchResults = await extractBatchWithGemini(emails, apiKey);
+      } catch (batchErr) {
+        console.warn(`[SYNC] Batch Gemini extraction failed, falling back to deterministic regex:`, batchErr);
+      }
 
-        let anyShipping = false;
-        for (const shipment of shipments) {
-          if (shipment.isShipping) {
-            reconcilePackage({
-              threadId: email.threadId,
-              messageId: email.gmailMessageId,
-              shipment,
-              receivedAtIso: email.receivedAtIso,
-            });
-            anyShipping = true;
-            reconciledCount++;
+      for (const email of emails) {
+        try {
+          const res = batchResults.get(email.gmailMessageId);
+          const shipments = res && res.isShipping !== false
+            ? res.shipments
+            : extractShipmentsWithRegex(email);
+
+          let anyShipping = false;
+          for (const shipment of shipments) {
+            if (shipment.isShipping) {
+              reconcilePackage({
+                threadId: email.threadId,
+                messageId: email.gmailMessageId,
+                shipment,
+                receivedAtIso: email.receivedAtIso,
+              });
+              anyShipping = true;
+              reconciledCount++;
+            }
           }
+          markEmailProcessed(email.gmailMessageId, email.receivedAtIso, anyShipping);
+        } catch (err) {
+          console.error(`[SYNC] Failed to process email ${email.gmailMessageId}:`, err);
         }
-        markEmailProcessed(email.gmailMessageId, email.receivedAtIso, anyShipping);
-      } catch (err) {
-        console.error(`[SYNC] Failed to process email ${email.gmailMessageId}:`, err);
+      }
+    } else {
+      // Offline / regex mode
+      for (const email of emails) {
+        try {
+          const shipments = extractShipmentsWithRegex(email);
+          let anyShipping = false;
+          for (const shipment of shipments) {
+            if (shipment.isShipping) {
+              reconcilePackage({
+                threadId: email.threadId,
+                messageId: email.gmailMessageId,
+                shipment,
+                receivedAtIso: email.receivedAtIso,
+              });
+              anyShipping = true;
+              reconciledCount++;
+            }
+          }
+          markEmailProcessed(email.gmailMessageId, email.receivedAtIso, anyShipping);
+        } catch (err) {
+          console.error(`[SYNC] Failed to process email ${email.gmailMessageId}:`, err);
+        }
       }
     }
 

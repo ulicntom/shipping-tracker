@@ -4,6 +4,7 @@ dist/
 *.sqlite-wal
 *.sqlite-shm
 *.sqlite-journal
+*.backup
 docs/
 .env
 .env.*

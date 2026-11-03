@@ -137,3 +137,65 @@ test('POST /api/packages/:id/status manually updates package status', async () =
   const updated = list.find((p) => p.id === pkg.id);
   assert.strictEqual(updated?.status, 'delivered');
 });
+
+test('GET /api/health returns system status and package count', async () => {
+  const res = await fetch(`${baseUrl}/api/health`);
+  assert.strictEqual(res.status, 200);
+  const data = (await res.json()) as { status: string; packagesCount: number; uptimeSeconds: number };
+  assert.strictEqual(data.status, 'ok');
+  assert.strictEqual(typeof data.packagesCount, 'number');
+  assert.strictEqual(typeof data.uptimeSeconds, 'number');
+});
+
+test('GET /auth/google redirects to Google OAuth endpoint', async () => {
+  const originalId = process.env.GOOGLE_CLIENT_ID;
+  process.env.GOOGLE_CLIENT_ID = 'test-client-id.apps.googleusercontent.com';
+
+  try {
+    const res = await fetch(`${baseUrl}/auth/google`, { redirect: 'manual' });
+    assert.strictEqual(res.status, 302);
+    const location = res.headers.get('location');
+    assert.ok(location);
+    assert.ok(location.startsWith('https://accounts.google.com/o/oauth2/v2/auth'));
+    assert.ok(location.includes('client_id=test-client-id.apps.googleusercontent.com'));
+    assert.ok(location.includes('redirect_uri='));
+    assert.ok(location.includes('oauth2callback'));
+  } finally {
+    process.env.GOOGLE_CLIENT_ID = originalId;
+  }
+});
+
+test('GET /oauth2callback exchanges authorization code for tokens and redirects', async () => {
+  const originalId = process.env.GOOGLE_CLIENT_ID;
+  const originalSec = process.env.GOOGLE_CLIENT_SECRET;
+  const originalFetch = globalThis.fetch;
+
+  process.env.GOOGLE_CLIENT_ID = 'test-client-id';
+  process.env.GOOGLE_CLIENT_SECRET = 'test-client-sec';
+
+  // Mock Google token exchange
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url.includes('oauth2.googleapis.com/token')) {
+      return new Response(
+        JSON.stringify({
+          access_token: 'web-access-token-123',
+          refresh_token: 'web-refresh-token-456',
+          expires_in: 3600,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return originalFetch(input, init);
+  };
+
+  try {
+    const res = await fetch(`${baseUrl}/oauth2callback?code=mock-auth-code`, { redirect: 'manual' });
+    assert.strictEqual(res.status, 302);
+    assert.strictEqual(res.headers.get('location'), '/?connected=1');
+  } finally {
+    process.env.GOOGLE_CLIENT_ID = originalId;
+    process.env.GOOGLE_CLIENT_SECRET = originalSec;
+    globalThis.fetch = originalFetch;
+  }
+});

@@ -6,10 +6,12 @@ import {
   reconcilePackage,
   deduplicateExistingPackages,
   setPackageStatus,
+  getTokens,
+  saveTokens,
 } from './db.ts';
 import { getValidAccessToken, fetchUnreadShippingEmails } from './gmail.ts';
 import { extractShipment, extractShipments, getCarrierTrackingUrl } from './extractor.ts';
-import { syncCarrierStatuses, importDbPackagesTo17Track } from './carrier.ts';
+import { syncCarrierStatuses, importDbPackagesTo17Track, rehydrateFrom17Track } from './carrier.ts';
 import type { PackageRecord, PackageStatus, TrackingCheckpoint } from './types.ts';
 
 let isSyncing = false;
@@ -233,6 +235,7 @@ export function renderEventCell(pkg: PackageRecord): string {
 function renderDashboardHtml(packages: PackageRecord[]): string {
   const active = packages.filter((p) => p.status !== 'delivered');
   const delivered = packages.filter((p) => p.status === 'delivered');
+  const isGmailConnected = Boolean(getTokens() || process.env.GMAIL_REFRESH_TOKEN);
 
   const formatStatus = (s: string) => {
     switch (s) {
@@ -446,7 +449,10 @@ function renderDashboardHtml(packages: PackageRecord[]): string {
           <div>
             <h1>Package Tracker</h1>
           </div>
-          <div style="display: flex; gap: 8px;">
+          <div style="display: flex; gap: 8px; align-items: center;">
+            ${isGmailConnected
+              ? '<span style="color: #2e7d32; font-size: 0.85em; font-weight: 600; padding: 4px 8px; background: rgba(46, 125, 50, 0.1); border-radius: 4px;">✔ Gmail Connected</span>'
+              : '<a href="/auth/google" class="action-btn" style="background: #1a73e8; color: white; text-decoration: none; font-weight: 500; font-size: 0.85em; padding: 6px 12px; border-radius: 4px; display: inline-flex; align-items: center;">🔗 Connect Gmail</a>'}
             <button id="sync-17track-btn" class="action-btn" onclick="trigger17TrackSync(this)" style="font-weight: 500;">↗ 17TRACK Sync</button>
             <button id="sync-btn" onclick="triggerSync(this)">↻ Sync Now</button>
           </div>
@@ -581,8 +587,134 @@ export function createServer(): http.Server {
       return;
     }
 
-    // POST /api/sync -> Manual sync trigger
-    if (req.method === 'POST' && reqUrl.pathname === '/api/sync') {
+    // GET /api/health -> Cloud health check
+    if (req.method === 'GET' && reqUrl.pathname === '/api/health') {
+      const packages = getAllPackages();
+      const hasAuth = Boolean(getTokens() || process.env.GMAIL_REFRESH_TOKEN);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          status: 'ok',
+          uptimeSeconds: Math.floor(process.uptime()),
+          packagesCount: packages.length,
+          gmailConnected: hasAuth,
+          timestamp: new Date().toISOString(),
+        })
+      );
+      return;
+    }
+
+    // GET /auth/google -> Initiate Google OAuth flow in browser
+    if (req.method === 'GET' && reqUrl.pathname === '/auth/google') {
+      const clientId = process.env.GOOGLE_CLIENT_ID;
+      if (!clientId) {
+        res.writeHead(500, { 'Content-Type': 'text/plain' });
+        res.end('GOOGLE_CLIENT_ID is not configured in server environment.');
+        return;
+      }
+      const proto =
+        req.headers['x-forwarded-proto'] ||
+        ('encrypted' in req.socket && (req.socket as { encrypted?: boolean }).encrypted ? 'https' : 'http');
+      const host = req.headers.host || 'localhost:3000';
+      const redirectUri = `${proto}://${host}/oauth2callback`;
+
+      const authUrl = new URL('https://accounts.google.com/o/oauth2/v2/auth');
+      authUrl.searchParams.set('client_id', clientId);
+      authUrl.searchParams.set('redirect_uri', redirectUri);
+      authUrl.searchParams.set('response_type', 'code');
+      authUrl.searchParams.set('scope', 'https://www.googleapis.com/auth/gmail.readonly');
+      authUrl.searchParams.set('access_type', 'offline');
+      authUrl.searchParams.set('prompt', 'consent');
+
+      res.writeHead(302, { Location: authUrl.toString() });
+      res.end();
+      return;
+    }
+
+    // GET /oauth2callback -> Handle Google OAuth redirect callback
+    if (req.method === 'GET' && reqUrl.pathname === '/oauth2callback') {
+      const code = reqUrl.searchParams.get('code');
+      const error = reqUrl.searchParams.get('error');
+
+      if (error) {
+        res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<h1>Authentication Failed</h1><p>${escapeHtml(error)}</p><a href="/">Return to Dashboard</a>`);
+        return;
+      }
+
+      if (!code) {
+        res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end('<h1>Missing code parameter</h1><a href="/">Return to Dashboard</a>');
+        return;
+      }
+
+      const clientId = process.env.GOOGLE_CLIENT_ID;
+      const clientSecret = process.env.GOOGLE_CLIENT_SECRET;
+      if (!clientId || !clientSecret) {
+        res.writeHead(500, { 'Content-Type': 'text/plain' });
+        res.end('GOOGLE_CLIENT_ID or GOOGLE_CLIENT_SECRET not configured.');
+        return;
+      }
+
+      try {
+        const proto =
+        req.headers['x-forwarded-proto'] ||
+        ('encrypted' in req.socket && (req.socket as { encrypted?: boolean }).encrypted ? 'https' : 'http');
+        const host = req.headers.host || 'localhost:3000';
+        const redirectUri = `${proto}://${host}/oauth2callback`;
+
+        const tokenResponse = await fetch('https://oauth2.googleapis.com/token', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({
+            code,
+            client_id: clientId,
+            client_secret: clientSecret,
+            redirect_uri: redirectUri,
+            grant_type: 'authorization_code',
+          }).toString(),
+        });
+
+        if (!tokenResponse.ok) {
+          const errText = await tokenResponse.text();
+          throw new Error(`Token exchange failed (${tokenResponse.status}): ${errText}`);
+        }
+
+        const data = (await tokenResponse.json()) as {
+          access_token: string;
+          refresh_token?: string;
+          expires_in: number;
+        };
+
+        saveTokens({
+          accessToken: data.access_token,
+          refreshToken: data.refresh_token || '',
+          expiresAtMs: Date.now() + (data.expires_in || 3600) * 1000,
+        });
+
+        console.log('[AUTH] Gmail account successfully connected via web login!');
+        if (data.refresh_token) {
+          console.log(`[AUTH] GMAIL_REFRESH_TOKEN=${data.refresh_token}`);
+        }
+
+        // Trigger background sync after login
+        syncPipeline().catch((err) => console.error('[AUTH] Post-login sync error:', err.message));
+
+        res.writeHead(302, { Location: '/?connected=1' });
+        res.end();
+      } catch (err) {
+        res.writeHead(500, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(
+          `<h1>Authentication Error</h1><p>${escapeHtml(
+            err instanceof Error ? err.message : String(err)
+          )}</p><a href="/">Return to Dashboard</a>`
+        );
+      }
+      return;
+    }
+
+    // GET or POST /api/sync -> Manual sync trigger (also supports uptime monitor GET pings)
+    if ((req.method === 'GET' || req.method === 'POST') && reqUrl.pathname === '/api/sync') {
       try {
         const result = await syncPipeline();
         res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -639,6 +771,13 @@ const isDirectExecution = Boolean(process.argv[1] && fileURLToPath(import.meta.u
 if (isDirectExecution) {
   initDb();
   deduplicateExistingPackages();
+
+  // If newly initialized or empty database on cold start, rehydrate from 17TRACK cloud account
+  if (getAllPackages().length === 0) {
+    rehydrateFrom17Track().catch((err) => {
+      console.warn('[INIT] 17TRACK rehydration skipped:', err instanceof Error ? err.message : String(err));
+    });
+  }
 
   const port = Number(process.env.PORT) || 3000;
   const server = createServer();

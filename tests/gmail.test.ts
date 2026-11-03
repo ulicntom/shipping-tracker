@@ -161,16 +161,54 @@ test('getValidAccessToken refreshes token when expired or < 60 seconds remain', 
   assert.ok(updatedTokens.expiresAtMs > Date.now() + 3500000);
 });
 
-test('getValidAccessToken throws if no tokens exist in database', async () => {
-  await assert.rejects(
-    async () => {
-      await getValidAccessToken('client-id', 'client-secret');
-    },
-    {
-      name: 'Error',
-      message: /No OAuth tokens found in database/,
-    }
-  );
+test('getValidAccessToken throws if no tokens exist in database and no GMAIL_REFRESH_TOKEN env var', async () => {
+  const originalEnv = process.env.GMAIL_REFRESH_TOKEN;
+  delete process.env.GMAIL_REFRESH_TOKEN;
+  try {
+    await assert.rejects(
+      async () => {
+        await getValidAccessToken('client-id', 'client-secret');
+      },
+      {
+        name: 'Error',
+        message: /No OAuth tokens found in database/,
+      }
+    );
+  } finally {
+    process.env.GMAIL_REFRESH_TOKEN = originalEnv;
+  }
+});
+
+test('getValidAccessToken auto-bootstraps from process.env.GMAIL_REFRESH_TOKEN when database is empty', async () => {
+  const originalEnv = process.env.GMAIL_REFRESH_TOKEN;
+  process.env.GMAIL_REFRESH_TOKEN = 'bootstrap-refresh-token-123';
+
+  let capturedBody = '';
+  globalThis.fetch = async (url, options) => {
+    capturedBody = String(options?.body);
+    return new Response(
+      JSON.stringify({
+        access_token: 'bootstrapped-access-token-456',
+        expires_in: 3600,
+        token_type: 'Bearer',
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  };
+
+  try {
+    const token = await getValidAccessToken('boot-client', 'boot-secret');
+    assert.strictEqual(token, 'bootstrapped-access-token-456');
+    assert.ok(capturedBody.includes('refresh_token=bootstrap-refresh-token-123'));
+
+    // Verify token was saved to SQLite database
+    const saved = getTokens();
+    assert.ok(saved);
+    assert.strictEqual(saved.accessToken, 'bootstrapped-access-token-456');
+    assert.strictEqual(saved.refreshToken, 'bootstrap-refresh-token-123');
+  } finally {
+    process.env.GMAIL_REFRESH_TOKEN = originalEnv;
+  }
 });
 
 test('fetchUnreadShippingEmails queries Gmail, skips processed emails, and extracts content', async () => {

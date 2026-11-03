@@ -81,6 +81,15 @@ const server = http.createServer(async (req, res) => {
         expiresAtMs: Date.now() + data.expires_in * 1000,
       });
 
+      console.log('\x1b[32m✔ Authentication successful! Tokens saved to SQLite.\x1b[0m');
+      if (data.refresh_token) {
+        console.log('\n\x1b[32m--------------------------------------------------------\x1b[0m');
+        console.log('\x1b[32m✔ GMAIL_REFRESH_TOKEN:\x1b[0m');
+        console.log(`\x1b[36m${data.refresh_token}\x1b[0m`);
+        console.log('\x1b[32m(Optional: Add this to your Render environment variables)\x1b[0m');
+        console.log('\x1b[32m--------------------------------------------------------\x1b[0m\n');
+      }
+
       res.writeHead(200, { 'Content-Type': 'text/html' });
       res.end(`
         <!DOCTYPE html>

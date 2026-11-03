@@ -7,6 +7,7 @@ import {
   format17TrackRemark,
   markPackageRegistered,
   updatePackageFromCarrier,
+  getDb,
 } from './db.ts';
 
 const PUBLIC_KEY_PEM = `-----BEGIN PUBLIC KEY-----
@@ -540,4 +541,137 @@ export async function syncCarrierStatuses(): Promise<{ checked: number; updated:
   }
 
   return { checked: codes.length, updated: updatedCount };
+}
+
+/**
+ * Rehydrates packages from the user's 17TRACK account on cold start.
+ * Parses "[Merchant] Item Summary" remarks and populates the local/in-memory SQLite database.
+ */
+export async function rehydrateFrom17Track(): Promise<{ rehydrated: number }> {
+  const email = process.env.SEVENTEENTRACK_EMAIL;
+  const pass = process.env.SEVENTEENTRACK_PASSWORD;
+
+  if (!email || !pass) {
+    return { rehydrated: 0 };
+  }
+
+  try {
+    if (!cachedCookies || Date.now() - lastLoginTimeMs > SESSION_TTL_MS) {
+      await login17TrackBuyer(email, pass);
+    }
+    const cookies = cachedCookies!;
+
+    const activeRes = await call17TrackBuyerOrderApi(
+      'GetTrackInfoList',
+      { IsArchived: false, Page: 1, PerPage: 50 },
+      cookies
+    );
+    const activeItems: any[] = typeof activeRes.Json === 'string' ? JSON.parse(activeRes.Json) : activeRes.Json ?? [];
+    activeItems.forEach((it) => {
+      it._isArchived = false;
+    });
+
+    let archivedItems: any[] = [];
+    try {
+      const archRes = await call17TrackBuyerOrderApi(
+        'GetTrackInfoList',
+        { IsArchived: true, Page: 1, PerPage: 50 },
+        cookies
+      );
+      archivedItems = typeof archRes.Json === 'string' ? JSON.parse(archRes.Json) : archRes.Json ?? [];
+      archivedItems.forEach((it) => {
+        it._isArchived = true;
+      });
+    } catch {
+      // Ignore archived fetch error
+    }
+
+    const allItems = [...activeItems, ...archivedItems];
+    const db = getDb();
+    let rehydratedCount = 0;
+
+    for (const item of allItems) {
+      const trackNo = String(item.FTrackNo || item.trackNo || item.number || '').trim();
+      if (!trackNo) continue;
+
+      const existing = db
+        .prepare('SELECT id FROM packages WHERE tracking_number = ? LIMIT 1')
+        .get(trackNo) as { id: number } | undefined;
+
+      let lastEventText: string | undefined;
+      let latestLocation: string | undefined;
+      let lastEventTimeIso: string | undefined;
+      const checkpoints: TrackingCheckpoint[] = [];
+
+      if (item.FLastEvent) {
+        try {
+          const ev = typeof item.FLastEvent === 'string' ? JSON.parse(item.FLastEvent) : item.FLastEvent;
+          lastEventText = ev.z ? String(ev.z).trim() : undefined;
+          latestLocation = [ev.c, ev.d].filter(Boolean).join(', ') || undefined;
+          if (ev.a) {
+            lastEventTimeIso = new Date(ev.a).toISOString();
+          }
+          if (lastEventText) {
+            checkpoints.push({
+              timeIso: lastEventTimeIso || new Date().toISOString(),
+              description: lastEventText,
+              location: latestLocation,
+            });
+          }
+        } catch {}
+      }
+
+      const isArchived = Boolean(item._isArchived);
+      const status = isArchived ? 'delivered' : map17TrackStatus(item.FPackageState ?? item.state);
+      const carrier = item.FFirstCarrierName || item.carrier || null;
+
+      // Parse remark: "[Merchant] Item Summary"
+      const remarkStr = String(item.FRemark || '').trim();
+      const match = remarkStr.match(/^\[([^\]]+)\]\s*(.*)$/);
+      const merchant = match ? match[1].trim() : (remarkStr ? 'Online Order' : null);
+      const itemSummary = match ? match[2].trim() : (remarkStr || null);
+
+      if (!existing) {
+        db.prepare(`
+          INSERT INTO packages (
+            tracking_number, carrier, merchant, item_summary, status,
+            status_rank, latest_location, last_event_text, last_event_time_iso,
+            events_json, tracker_registered, updated_at_iso
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+        `).run(
+          trackNo,
+          carrier,
+          merchant,
+          itemSummary,
+          status,
+          status === 'delivered' ? 4 : status === 'out_for_delivery' ? 3 : 2,
+          latestLocation || null,
+          lastEventText || null,
+          lastEventTimeIso || null,
+          checkpoints.length > 0 ? JSON.stringify(checkpoints) : null,
+          lastEventTimeIso || new Date().toISOString()
+        );
+        rehydratedCount++;
+      } else {
+        updatePackageFromCarrier({
+          trackingNumber: trackNo,
+          carrier: carrier || undefined,
+          status,
+          lastEventText,
+          latestLocation,
+          lastEventTimeIso,
+          eventsJson: checkpoints.length > 0 ? JSON.stringify(checkpoints) : undefined,
+          updatedAtIso: lastEventTimeIso || new Date().toISOString(),
+        });
+      }
+    }
+
+    if (rehydratedCount > 0) {
+      console.log(`[17TRACK] Rehydrated ${rehydratedCount} packages from 17TRACK cloud account.`);
+    }
+    return { rehydrated: rehydratedCount };
+  } catch (err) {
+    console.warn('[17TRACK] Rehydration failed:', err instanceof Error ? err.message : String(err));
+    return { rehydrated: 0 };
+  }
 }

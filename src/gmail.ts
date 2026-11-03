@@ -16,13 +16,19 @@ export async function getValidAccessToken(
   clientSecret: string
 ): Promise<string> {
   const tokens = getTokens();
-  if (!tokens) {
+  const refreshToken = tokens?.refreshToken || process.env.GMAIL_REFRESH_TOKEN;
+
+  if (!tokens && !refreshToken) {
     throw new Error('No OAuth tokens found in database. Initial authorization required.');
   }
 
-  // If Date.now() < tokens.expiresAtMs - 60000, return tokens.accessToken
-  if (Date.now() < tokens.expiresAtMs - 60000) {
+  // If active tokens exist and > 60s remain before expiration, return accessToken
+  if (tokens && Date.now() < tokens.expiresAtMs - 60000) {
     return tokens.accessToken;
+  }
+
+  if (!refreshToken) {
+    throw new Error('No refresh token available to refresh Google OAuth access token.');
   }
 
   // Otherwise POST to https://oauth2.googleapis.com/token
@@ -35,7 +41,7 @@ export async function getValidAccessToken(
       grant_type: 'refresh_token',
       client_id: clientId,
       client_secret: clientSecret,
-      refresh_token: tokens.refreshToken,
+      refresh_token: refreshToken,
     }).toString(),
   });
 
@@ -54,7 +60,7 @@ export async function getValidAccessToken(
 
   const newTokens: OAuthTokens = {
     accessToken: data.access_token,
-    refreshToken: data.refresh_token || tokens.refreshToken,
+    refreshToken: data.refresh_token || refreshToken,
     expiresAtMs: Date.now() + data.expires_in * 1000,
   };
 

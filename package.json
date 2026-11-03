@@ -15,7 +15,11 @@
     "build": "tsc -p tsconfig.build.json",
     "test:extract": "node --experimental-strip-types --dns-result-order=ipv4first --env-file-if-exists=.env src/test-extractor.ts",
     "extract:month": "node --experimental-strip-types --dns-result-order=ipv4first --env-file-if-exists=.env scripts/fetch-emails.ts 30",
+    "print-token": "node --experimental-strip-types --env-file-if-exists=.env -e 'import { initDb, getTokens } from \"./src/db.ts\"; initDb(); const t = getTokens(); if (t?.refreshToken) console.log(\"\\x1b[32m✔ GMAIL_REFRESH_TOKEN=\" + t.refreshToken + \"\\x1b[0m\"); else console.log(\"No refresh token found. Run npm run auth first.\");'",
     "gen-key": "node -e \"console.log(require('node:crypto').randomBytes(32).toString('hex'))\""
+  },
+  "engines": {
+    "node": ">=22.6.0"
   },
   "keywords": [
     "gmail",

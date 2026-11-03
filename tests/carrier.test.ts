@@ -8,6 +8,7 @@ import {
   syncCarrierStatuses,
   reset17TrackBuyerSession,
   importDbPackagesTo17Track,
+  rehydrateFrom17Track,
 } from '../src/carrier.ts';
 
 const originalFetch = globalThis.fetch;
@@ -350,4 +351,81 @@ test('syncCarrierStatuses updates active packages from 17TRACK consumer account'
   assert.strictEqual(pkgs[0].statusRank, 3);
   assert.strictEqual(pkgs[0].lastEventText, 'Out for delivery with courier');
   assert.strictEqual(pkgs[0].latestLocation, 'Prague, Czech Republic');
+});
+
+test('rehydrateFrom17Track restores packages and remarks into empty database on cold start', async () => {
+  process.env.SEVENTEENTRACK_EMAIL = 'user@test.com';
+  process.env.SEVENTEENTRACK_PASSWORD = 'password123';
+
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url.includes('sign-in-by-password')) {
+      const headers = new Headers();
+      headers.append('set-cookie', 'session=abc123; Path=/');
+      return new Response(JSON.stringify({ code: 0 }), { status: 200, headers });
+    }
+
+    if (url.includes('orderapi/call')) {
+      const body = JSON.parse(String(init?.body ?? '{}'));
+      if (body.method === 'GetTrackInfoList' && body.param?.IsArchived === false) {
+        return new Response(
+          JSON.stringify({
+            Code: 0,
+            Json: [
+              {
+                FTrackNo: 'ACTIVE_123',
+                FRemark: '[MCHOSE] L7 Wireless Mouse',
+                FFirstCarrierName: 'YunExpress',
+                FPackageState: 10,
+                FLastEvent: JSON.stringify({
+                  z: 'In transit',
+                  a: '2026-11-01T12:00:00Z',
+                  c: 'Shenzhen',
+                }),
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (body.method === 'GetTrackInfoList' && body.param?.IsArchived === true) {
+        return new Response(
+          JSON.stringify({
+            Code: 0,
+            Json: [
+              {
+                FTrackNo: 'ARCHIVED_456',
+                FRemark: '[Uniqlo] Socks & Pants',
+                FFirstCarrierName: 'DHL',
+                FPackageState: 40,
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+    }
+
+    return new Response('{}', { status: 200 });
+  };
+
+  const res = await rehydrateFrom17Track();
+  assert.strictEqual(res.rehydrated, 2);
+
+  const pkgs = getAllPackages();
+  assert.strictEqual(pkgs.length, 2);
+
+  const activePkg = pkgs.find((p) => p.trackingNumber === 'ACTIVE_123');
+  assert.ok(activePkg);
+  assert.strictEqual(activePkg.merchant, 'MCHOSE');
+  assert.strictEqual(activePkg.itemSummary, 'L7 Wireless Mouse');
+  assert.strictEqual(activePkg.carrier, 'YunExpress');
+  assert.strictEqual(activePkg.status, 'shipped');
+  assert.strictEqual(activePkg.lastEventText, 'In transit');
+
+  const archivedPkg = pkgs.find((p) => p.trackingNumber === 'ARCHIVED_456');
+  assert.ok(archivedPkg);
+  assert.strictEqual(archivedPkg.merchant, 'Uniqlo');
+  assert.strictEqual(archivedPkg.itemSummary, 'Socks & Pants');
+  assert.strictEqual(archivedPkg.status, 'delivered');
 });

@@ -53,7 +53,8 @@ export async function syncPipeline(): Promise<{
 
     console.log(`[SYNC] Found ${emails.length} new unprocessed shipping emails.`);
     let reconciledCount = 0;
-    const apiKey = process.env.GEMINI_API_KEY?.trim();
+    const useRegexOnly = process.env.EXTRACTION_MODE === 'regex' || !process.env.GEMINI_API_KEY?.trim();
+    const apiKey = useRegexOnly ? undefined : process.env.GEMINI_API_KEY?.trim();
 
     if (apiKey && emails.length > 0) {
       console.log(`[SYNC] Batch extracting ${emails.length} emails with Gemini...`);

@@ -21,6 +21,12 @@ The sync runs at startup, every 30 minutes, after a web Gmail login, and on dema
 
 - **Gemini** (`extractBatchWithGemini`): 5 emails per request with a JSON response schema. Calls are paced at least 4.2 s apart (free tier: 15 RPM), and 429/5xx responses get up to 3 retries that honour `Retry-After`. The model comes from `GEMINI_MODEL` (default `gemini-3.5-flash`).
 - **Regex** (`extractShipmentsWithRegex`) covers UPS, YunExpress, Amazon TBA, Packeta, Česká pošta/Balíkovna, Cainiao, UPU S10, USPS, FedEx, DHL, PPL, DPD and GLS. It also handles tracking/order IDs in courier links and multi-package digests.
+- **Gemini failures:** each Gemini batch of 5 is retried on 429/5xx, timeouts and network errors. A batch that still fails sends only its own emails to regex.
+- **One shipment per parcel** (`consolidateShipments` in `pipeline.ts`, for both paths):
+  - shipments with the same order ID collapse into one, with the code named in the subject or text as the main code;
+  - a different code that the `[Extracted Link Data]` block pairs with the same order becomes an alternate. AliExpress names the current code in the text and an earlier one only in its tracking link.
+
+  Reconciliation records these alternates and merges in any row that already holds one, such as a code restored from 17TRACK without an order.
 - Both paths drop placeholder identifiers (`N/A`, `Number`, …), and both set status from the tracking number: `shipped` if there is one, `ordered` if not. Emails never decide delivery.
 
 ## Reconciliation

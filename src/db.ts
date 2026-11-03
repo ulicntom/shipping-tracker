@@ -372,6 +372,7 @@ export function reconcilePackage(input: ReconcileInput): PackageRecord {
         item_summary: longer(known.item_summary, itemSummary),
       });
       absorbOrderSiblings(known.id, merchant);
+      adoptAlternates(known.id, tracking, shipment.altTrackingNumbers);
       return toRecord(getRow(known.id)!);
     }
 
@@ -392,6 +393,7 @@ export function reconcilePackage(input: ReconcileInput): PackageRecord {
         ...(promote ? { is_misc: 0, status: 'shipped' as const } : {}),
       });
       absorbOrderSiblings(match.id, merchant);
+      adoptAlternates(match.id, tracking, shipment.altTrackingNumbers);
       return toRecord(getRow(match.id)!);
     }
 
@@ -407,6 +409,7 @@ export function reconcilePackage(input: ReconcileInput): PackageRecord {
       is_misc: 0,
       tracker_registered: 0,
     });
+    adoptAlternates(id, tracking, shipment.altTrackingNumbers);
     return toRecord(getRow(id)!);
   }
 
@@ -532,6 +535,35 @@ function mergeRows(target: PackageRow, dups: PackageRow[]): void {
   };
   updateRow(target.id, merged);
   Object.assign(target, merged);
+}
+
+/**
+ * Records codes the email ties to this parcel (e.g. an earlier code only in its tracking link) as
+ * alternates, merging in any row that already holds one (such as a code restored from 17TRACK
+ * without an order). The email's `primary` code stays the main one: the email names it as current.
+ */
+function adoptAlternates(id: number, primary: string, alternates: string[] | undefined): void {
+  const alts = (alternates ?? []).filter((a) => isValidTrackingNumber(a) && a.trim().toUpperCase() !== primary.toUpperCase());
+  if (alts.length === 0) return;
+
+  for (const alt of alts) {
+    const row = getRow(id)!;
+    const other = findByTracking(alt);
+    if (!other) {
+      updateRow(id, { alt_tracking_numbers: formatAltTracking([...parseAltTracking(row.alt_tracking_numbers), alt.trim()]) });
+    } else if (other.id !== id && isMerchantCompatible(other.merchant, row.merchant)) {
+      mergeRows(row, [other]);
+    }
+  }
+
+  const row = getRow(id)!;
+  const codes = trackingCodesOf(row);
+  if (row.tracking_number?.toUpperCase() !== primary.toUpperCase() && codes.some((c) => c.toUpperCase() === primary.toUpperCase())) {
+    updateRow(id, {
+      tracking_number: primary,
+      alt_tracking_numbers: formatAltTracking(codes.filter((c) => c.toUpperCase() !== primary.toUpperCase())),
+    });
+  }
 }
 
 /**

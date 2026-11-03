@@ -4,6 +4,7 @@ import { isValidTrackingNumber, isValidOrderId } from './rules.ts';
 
 const GEMINI_BATCH_SIZE = 5;
 const GEMINI_MAX_RETRIES = 3;
+const GEMINI_TIMEOUT_MS = 60_000;
 const MIN_GEMINI_INTERVAL_MS = 4_200;
 let lastGeminiCallMs = 0;
 
@@ -41,7 +42,8 @@ Set isShipping=false for:
 - Digital purchases, Steam games, software licenses, SaaS invoices, bank statements
 - Airline tickets, train tickets, hotel bookings, event tickets
 - Marketing newsletters, discount promos, or review requests
-If a single email contains multiple tracking numbers, output one entry per tracking number in the shipments array.`;
+Output one shipment per physical parcel. If an email lists several parcels with their own tracking numbers, output one entry each.
+If the same parcel has several codes (e.g. the current code in the text and an earlier code only in a link or the [Extracted Link Data] block), report the code named in the text as trackingNumber and the others in altTrackingNumbers.`;
 
 const BATCH_RESPONSE_SCHEMA = {
   type: 'ARRAY',
@@ -66,6 +68,7 @@ const BATCH_RESPONSE_SCHEMA = {
             },
             latestLocation: { type: 'STRING' },
             lastEventText: { type: 'STRING' },
+            altTrackingNumbers: { type: 'ARRAY', items: { type: 'STRING' } },
           },
           required: ['orderId', 'trackingNumber', 'carrier', 'merchant', 'itemSummary', 'status'],
         },
@@ -78,12 +81,23 @@ const BATCH_RESPONSE_SCHEMA = {
 async function callGemini(endpoint: string, requestBody: unknown): Promise<BatchExtractionResult[]> {
   for (let attempt = 0; ; attempt++) {
     await paceGeminiRequest();
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(requestBody),
-      signal: AbortSignal.timeout(60_000),
-    });
+    let res: Response;
+    try {
+      res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(requestBody),
+        signal: AbortSignal.timeout(GEMINI_TIMEOUT_MS),
+      });
+    } catch (err) {
+      // Timeouts and network errors are transient: retry like a 503
+      if (attempt < GEMINI_MAX_RETRIES) {
+        console.warn(`[GEMINI] Request failed (${err instanceof Error ? err.name : 'error'}), retrying (${attempt + 1}/${GEMINI_MAX_RETRIES})`);
+        await sleep(Math.pow(2, attempt + 1) * 2000);
+        continue;
+      }
+      throw err;
+    }
 
     if (res.ok) {
       const data = (await res.json()) as {
@@ -121,7 +135,9 @@ export async function extractBatchWithGemini(
 
   for (let i = 0; i < emails.length; i += GEMINI_BATCH_SIZE) {
     const chunk = emails.slice(i, i + GEMINI_BATCH_SIZE);
-    const parsedChunk = await callGemini(endpoint, {
+    let parsedChunk: BatchExtractionResult[];
+    try {
+      parsedChunk = await callGemini(endpoint, {
       systemInstruction: { parts: [{ text: BATCH_SYSTEM_INSTRUCTION }] },
       contents: [
         {
@@ -146,7 +162,12 @@ export async function extractBatchWithGemini(
         responseMimeType: 'application/json',
         responseSchema: BATCH_RESPONSE_SCHEMA,
       },
-    });
+      });
+    } catch (err) {
+      // Only this chunk falls back to regex (no result → selectShipments uses regex)
+      console.warn(`[GEMINI] Batch of ${chunk.length} emails failed, using regex for them:`, err instanceof Error ? err.message : String(err));
+      continue;
+    }
 
     for (const item of parsedChunk) {
       const isShipping = Boolean(item.isShipping);
@@ -161,6 +182,7 @@ export async function extractBatchWithGemini(
           itemSummary: trimOrNull(s.itemSummary),
           latestLocation: trimOrNull(s.latestLocation),
           lastEventText: trimOrNull(s.lastEventText),
+          altTrackingNumbers: (s.altTrackingNumbers ?? []).map((t) => t.trim()).filter((t) => isValidTrackingNumber(t)),
         })),
       });
     }

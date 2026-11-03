@@ -3,6 +3,7 @@ import { getValidAccessToken, fetchUnreadShippingEmails } from './gmail.ts';
 import { extractBatchWithGemini, extractShipmentsWithRegex } from './extractor.ts';
 import { syncCarrierStatuses } from './carrier.ts';
 import type { BatchExtractionResult, ExtractedShipment, ParsedEmail } from './types.ts';
+import { isValidTrackingNumber } from './rules.ts';
 
 const LOOKBACK_DAYS = 30;
 const SHIPPING_KEYWORDS = [
@@ -26,7 +27,58 @@ export function selectShipments(email: ParsedEmail, geminiResult?: BatchExtracti
       ? geminiResult.shipments
       : []
     : extractShipmentsWithRegex(email);
-  return shipments.filter((s) => s.isShipping);
+  return consolidateShipments(email, shipments.filter((s) => s.isShipping));
+}
+
+const LINK_DATA_MARKER = '[Extracted Link Data]';
+
+/** Order/tracking pairs that gmail.ts found in the email's links (the "[Extracted Link Data]" block). */
+function linkedCodes(email: ParsedEmail): Array<{ orderId: string | null; tracking: string }> {
+  const at = email.cleanBody.indexOf(LINK_DATA_MARKER);
+  if (at < 0) return [];
+  const block = email.cleanBody.slice(at);
+  return [...block.matchAll(/(?:Order ID:\s*([A-Za-z0-9_-]+)\s+)?Tracking:\s*([A-Za-z0-9]+)/g)]
+    .map((m) => ({ orderId: m[1] ?? null, tracking: m[2] }))
+    .filter((p) => isValidTrackingNumber(p.tracking));
+}
+
+/**
+ * Turns an email's shipments into one per parcel, independent of extractor or carrier:
+ *  - shipments with the same order ID collapse into one; the code named in the subject or visible
+ *    text is the main one, the others become alternates;
+ *  - a different code that the email's links pair with the same order becomes an alternate
+ *    (AliExpress shows the current code in the text and an earlier one only in its tracking link).
+ */
+export function consolidateShipments(email: ParsedEmail, shipments: ExtractedShipment[]): ExtractedShipment[] {
+  const visibleText = (email.subject + '\n' + email.cleanBody.split(LINK_DATA_MARKER)[0]).toUpperCase();
+  const named = (s: ExtractedShipment) => Boolean(s.trackingNumber && visibleText.includes(s.trackingNumber.toUpperCase()));
+
+  const result: ExtractedShipment[] = [];
+  const byOrder = new Map<string, ExtractedShipment[]>();
+  for (const s of shipments) {
+    if (!s.orderId) result.push({ ...s });
+    else byOrder.set(s.orderId.toLowerCase(), [...(byOrder.get(s.orderId.toLowerCase()) ?? []), s]);
+  }
+  for (const group of byOrder.values()) {
+    const tracked = group.filter((s) => s.trackingNumber);
+    const main = tracked.find(named) ?? tracked.at(-1) ?? group[0];
+    const codes = new Set(group.flatMap((s) => [s.trackingNumber, ...(s.altTrackingNumbers ?? [])]).filter((c): c is string => Boolean(c)));
+    codes.delete(main.trackingNumber ?? '');
+    const summary = group.map((s) => s.itemSummary).reduce((a, b) => ((b?.length ?? 0) > (a?.length ?? 0) ? b : a), null as string | null | undefined);
+    result.push({ ...main, itemSummary: summary ?? main.itemSummary, altTrackingNumbers: [...codes] });
+  }
+
+  const links = linkedCodes(email);
+  for (const s of result) {
+    if (!s.trackingNumber || !s.orderId) continue;
+    const alts = new Set(s.altTrackingNumbers ?? []);
+    for (const link of links) {
+      const sameOrder = link.orderId?.toLowerCase() === s.orderId.toLowerCase();
+      if (sameOrder && link.tracking.toUpperCase() !== s.trackingNumber.toUpperCase()) alts.add(link.tracking);
+    }
+    s.altTrackingNumbers = [...alts];
+  }
+  return result;
 }
 
 function geminiKey(): string | undefined {

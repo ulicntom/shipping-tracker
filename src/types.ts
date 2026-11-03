@@ -105,7 +105,8 @@ export interface ExtractedShipment {
   isShipping: boolean;
   orderId?: string | null;
   trackingNumber?: string | null;
-  altTrackingNumber?: string | null;
+  /** Other codes of the same parcel seen in the email (e.g. only in a tracking link). */
+  altTrackingNumbers?: string[];
   carrier?: string | null;
   merchant?: string | null;
   itemSummary?: string | null;

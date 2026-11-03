@@ -68,7 +68,7 @@ export async function extractBatchWithGemini(
   }
 
   const results = new Map<string, BatchExtractionResult>();
-  const batchSize = 10;
+  const batchSize = 5;
   const model = process.env.GEMINI_MODEL ?? 'gemini-3.5-flash';
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
 
@@ -104,7 +104,7 @@ export async function extractBatchWithGemini(
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(requestBody),
-        signal: AbortSignal.timeout(30_000),
+        signal: AbortSignal.timeout(60_000),
       });
 
       if (res.ok) {

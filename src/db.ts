@@ -1118,9 +1118,16 @@ export function updatePackageFromCarrier(update: CarrierWebhookUpdate): boolean 
 
   if (!existing) return false;
 
-  const incomingRank = STATUS_RANKS[update.status] ?? existing.status_rank;
-  const nextRank = Math.max(existing.status_rank, incomingRank);
-  const nextStatus = incomingRank >= existing.status_rank ? update.status : existing.status;
+  // 17TRACK is the authoritative source for carrier status.
+  // Prevent regressing from 'delivered' to an in-transit status.
+  let nextStatus = update.status;
+  let nextRank = STATUS_RANKS[update.status] ?? 2;
+
+  if (existing.status === 'delivered' && update.status !== 'delivered') {
+    nextStatus = 'delivered';
+    nextRank = 4;
+  }
+
   const nowIso = update.updatedAtIso ?? new Date().toISOString();
 
   db.prepare(`

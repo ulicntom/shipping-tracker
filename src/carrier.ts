@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import type { CarrierWebhookUpdate, PackageRecord, PackageStatus, TrackingCheckpoint } from './types.ts';
 import {
   addAlternateTracking,
+  getAllPackages,
   getPackageByAlternateTracking,
   getPackageByTracking,
   getTrackedPackages,
@@ -164,8 +165,21 @@ function movedToTracking(remark: unknown): string | null {
   return String(remark || '').match(MOVED_TO)?.[1] ?? null;
 }
 
+/** Suffix on the remark of an archived Misc order's code, so a cold start restores it as Misc, not delivered. */
+const MISC_TAG = ' [misc]';
+
+function isMiscRemark(remark: unknown): boolean {
+  return String(remark || '').trimEnd().endsWith(MISC_TAG.trim());
+}
+
+/** Remark for a code that is archived because its package needs no more tracking. */
+function formatRetiredRemark(pkg: PackageRecord): string {
+  if (pkg.status === 'delivered') return format17TrackRemark(pkg);
+  return format17TrackRemark(pkg).slice(0, 200 - MISC_TAG.length).trimEnd() + MISC_TAG;
+}
+
 function parseRemark(remark: unknown): { merchant: string | null; itemSummary: string | null } {
-  const str = String(remark || '').replace(MOVED_TO, '').trim();
+  const str = String(remark || '').replace(MOVED_TO, '').replace(/\s*\[misc\]\s*$/, '').trim();
   const match = str.match(/^\[([^\]]+)\]\s*(.*)$/);
   if (match) return { merchant: match[1].trim(), itemSummary: match[2].trim() };
   return { merchant: str ? 'Online Order' : null, itemSummary: str || null };
@@ -425,7 +439,6 @@ export async function sync17TrackBuyer(
   email: string,
   pass: string
 ): Promise<CarrierWebhookUpdate[]> {
-  if (trackingNumbers.length === 0) return [];
   const cookies = await ensureSession(email, pass);
   const items = await listTracks(cookies, false);
   const listed = new Set(items.map(trackNo));
@@ -472,6 +485,20 @@ export async function sync17TrackBuyer(
       continue;
     }
 
+    // Main code of a package that needs no more tracking (delivered, or a Misc order): free the
+    // active slot. This includes codes 17TRACK can't track ("Not found"), which never report delivered.
+    const retired = requested.has(num) ? null : getPackageByTracking(num);
+    if (retired && (retired.status === 'delivered' || retired.isMisc)) {
+      if (item.FTrackInfoId) {
+        const id = String(item.FTrackInfoId);
+        await syncRemark(cookies, id, item.FRemark, formatRetiredRemark(retired));
+        await archive(cookies, id).catch(() => {
+          // Non-critical: retried on the next sync
+        });
+      }
+      continue;
+    }
+
     const state = trackState(item);
     if (state === 'invalid') {
       // Only a package's primary number moves it; an old handover code going invalid must not
@@ -507,7 +534,8 @@ export async function syncCarrierStatuses(): Promise<{ checked: number; updated:
   const codes = getTrackedPackages()
     .map((p) => (p.trackingNumber ?? '').trim())
     .filter(Boolean);
-  if (codes.length === 0) {
+  // Delivered and Misc packages still need a pass to archive their codes in 17TRACK
+  if (!getAllPackages().some((p) => p.trackingNumber)) {
     return { checked: 0, updated: 0 };
   }
 
@@ -655,14 +683,17 @@ export async function rehydrateFrom17Track(): Promise<{ rehydrated: number }> {
         alternates.push({ alternate: trackNo(item), primary: movedTo });
         continue;
       }
-      const update = parseTrackItem(item, { archived: isArchived });
+      // Archived by us as a Misc order ("[misc]"): it was never delivered
+      const archivedMisc = isArchived && isMiscRemark(item.FRemark);
+      const update = parseTrackItem(item, { archived: isArchived && !archivedMisc });
+      if (archivedMisc) update.status = 'ordered';
       const state = trackState(item);
       if (hasPackageWithTracking(update.trackingNumber)) {
         // An item without a 17TRACK result carries no status worth applying
-        if (isArchived || state === 'tracked') updatePackageFromCarrier(update);
+        if ((isArchived && !archivedMisc) || state === 'tracked') updatePackageFromCarrier(update);
       } else {
         insertFromCarrier(update, parseRemark(item.FRemark));
-        if (!isArchived && state === 'invalid') markMiscByTracking(update.trackingNumber);
+        if (archivedMisc || (!isArchived && state === 'invalid')) markMiscByTracking(update.trackingNumber);
         rehydrated++;
       }
     }

@@ -1,6 +1,6 @@
 import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert';
-import { initDb, closeDb, reconcilePackage, getAllPackages, getDb } from '../src/db.ts';
+import { initDb, closeDb, reconcilePackage, getAllPackages, getDb, getPackageById } from '../src/db.ts';
 import {
   rsaEncryptPassword,
   login17TrackBuyer,
@@ -660,4 +660,63 @@ test('regular sync labels an already archived earlier code with "[moved to X]"',
   assert.strictEqual(remark?.param.Remark, '[AliExpress] DualShock board [moved to DR4631417236E]');
   assert.ok(!calls.some((c) => c.method === 'SetTrackRemark' && c.param.TrackInfoId === 'id-dr'), 'correct remark untouched');
   assert.strictEqual(getAllPackages()[0].status, 'shipped');
+});
+
+test('sync archives "Not found" codes of delivered packages and Misc orders, leaving unknown codes alone', async () => {
+  process.env.SEVENTEENTRACK_EMAIL = 'user@test.com';
+  process.env.SEVENTEENTRACK_PASSWORD = 'password123';
+  const isic = reconcilePackage({
+    threadId: 'th-isic', messageId: 'm-isic', receivedAtIso: '2026-10-21T10:00:00Z',
+    shipment: { isShipping: true, trackingNumber: '5043324665', merchant: 'ISIC (GTS Alive)', itemSummary: 'ISIC card', status: 'shipped' },
+  });
+  getDb().prepare("UPDATE packages SET status = 'delivered' WHERE id = ?").run(isic.id!); // marked delivered by hand
+  const alza = reconcilePackage({
+    threadId: 'th-alza', messageId: 'm-alza', receivedAtIso: '2026-11-01T10:00:00Z',
+    shipment: { isShipping: true, trackingNumber: '4037864535', merchant: 'Alza.cz', itemSummary: 'LED žárovka', status: 'shipped' },
+  });
+  getDb().prepare('UPDATE packages SET is_misc = 1 WHERE id = ?').run(alza.id!); // 17TRACK can't track it
+
+  // Shapes observed on the real account: FTrackStateType 0, no FPackageState, no remark
+  const notFound = (id: string, num: string) => ({ FTrackInfoId: id, FTrackNo: num, FTrackStateType: 0, FRemark: null });
+  const calls = mock17Track({
+    active: [notFound('id-isic', '5043324665'), notFound('id-alza', '4037864535'), notFound('id-unknown', '4037624946')],
+    archived: [],
+  });
+
+  // Only an Active, undelivered package keeps the sync talking to 17TRACK
+  reconcilePackage({
+    threadId: 'th-yt', messageId: 'm-yt', receivedAtIso: '2026-11-01T10:00:00Z',
+    shipment: { isShipping: true, trackingNumber: 'YT2630200704530542', merchant: 'MCHOSE', status: 'shipped' },
+  });
+  await syncCarrierStatuses();
+
+  const archived = calls.filter((c) => c.method === 'SetTrackArchived').map((c) => c.param.TrackInfoIds[0]);
+  assert.ok(archived.includes('id-isic'));
+  assert.ok(archived.includes('id-alza'));
+  assert.ok(!archived.includes('id-unknown'), 'codes not in the DB are left alone');
+
+  const remarkOf = (id: string) => calls.find((c) => c.method === 'SetTrackRemark' && c.param.TrackInfoId === id)?.param.Remark;
+  assert.strictEqual(remarkOf('id-isic'), '[ISIC (GTS Alive)] ISIC card');
+  assert.strictEqual(remarkOf('id-alza'), '[Alza.cz] LED žárovka [misc]');
+
+  assert.strictEqual(getPackageById(isic.id!)!.status, 'delivered');
+  assert.strictEqual(getPackageById(alza.id!)!.isMisc, true);
+});
+
+test('rehydrate restores a "[misc]"-tagged archived code as a Misc order, not a delivered package', async () => {
+  process.env.SEVENTEENTRACK_EMAIL = 'user@test.com';
+  process.env.SEVENTEENTRACK_PASSWORD = 'password123';
+  mock17Track({
+    active: [],
+    archived: [{ FTrackInfoId: 'id-alza', FTrackNo: '4037864535', FTrackStateType: 0, FRemark: '[Alza.cz] LED žárovka [misc]' }],
+  });
+
+  await rehydrateFrom17Track();
+
+  const [pkg] = getAllPackages();
+  assert.strictEqual(pkg.trackingNumber, '4037864535');
+  assert.strictEqual(pkg.isMisc, true);
+  assert.strictEqual(pkg.status, 'ordered');
+  assert.strictEqual(pkg.merchant, 'Alza.cz');
+  assert.strictEqual(pkg.itemSummary, 'LED žárovka');
 });

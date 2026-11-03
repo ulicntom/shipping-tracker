@@ -56,7 +56,9 @@ export async function extractEmails(emails: ParsedEmail[]): Promise<Map<string, 
 export async function ingestEmails(emails: ParsedEmail[]): Promise<number> {
   const extracted = await extractEmails(emails);
   let reconciled = 0;
-  for (const email of emails) {
+  // Gmail lists newest first; apply emails in the order they happened so the newest code wins
+  const chronological = [...emails].sort((a, b) => a.receivedAtIso.localeCompare(b.receivedAtIso));
+  for (const email of chronological) {
     try {
       const shipments = extracted.get(email.gmailMessageId) ?? [];
       for (const shipment of shipments) {

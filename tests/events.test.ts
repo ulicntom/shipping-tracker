@@ -195,7 +195,7 @@ test('updatePackageFromCarrier persists last event text, time, and checkpoint hi
   assert.strictEqual(pkg.eventsJson, JSON.stringify(checkpoints));
 });
 
-test('updatePackageFromCarrier matches by alt_tracking_numbers', () => {
+test('updatePackageFromCarrier ignores updates for an earlier handover code', () => {
   // First insert with handover: primary DR4631417236E and alt AP00100104770983
   reconcilePackage({
     threadId: 'th-handover',
@@ -223,18 +223,20 @@ test('updatePackageFromCarrier matches by alt_tracking_numbers', () => {
     },
   });
 
-  // Now update carrier using origin AP00100104770983 (which is now in alt_tracking_numbers)
+  // The export-leg code is now an alternate: its (stale) 17TRACK status must not move the package
   const ok = updatePackageFromCarrier({
     trackingNumber: 'AP00100104770983',
-    status: 'out_for_delivery',
-    lastEventText: 'Out for delivery via Česká pošta',
-    latestLocation: 'Prague',
+    status: 'delivered',
+    lastEventText: 'Delivered (stale export-leg status)',
   });
-
-  assert.strictEqual(ok, true);
+  assert.strictEqual(ok, false);
 
   const pkgs = getAllPackages();
   assert.strictEqual(pkgs.length, 1);
-  assert.strictEqual(pkgs[0].status, 'out_for_delivery');
-  assert.strictEqual(pkgs[0].lastEventText, 'Out for delivery via Česká pošta');
+  assert.strictEqual(pkgs[0].trackingNumber, 'DR4631417236E');
+  assert.strictEqual(pkgs[0].status, 'shipped');
+
+  // The live last-mile code still updates it
+  assert.strictEqual(updatePackageFromCarrier({ trackingNumber: 'DR4631417236E', status: 'out_for_delivery' }), true);
+  assert.strictEqual(getAllPackages()[0].status, 'out_for_delivery');
 });

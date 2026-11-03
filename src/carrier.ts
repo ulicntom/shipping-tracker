@@ -1,6 +1,9 @@
 import crypto from 'node:crypto';
 import type { CarrierWebhookUpdate, PackageRecord, PackageStatus, TrackingCheckpoint } from './types.ts';
 import {
+  addAlternateTracking,
+  getPackageByAlternateTracking,
+  getPackageByTracking,
   getTrackedPackages,
   hasPackageWithTracking,
   insertFromCarrier,
@@ -148,8 +151,21 @@ export function format17TrackRemark(pkg: {
   return remark.length > 200 ? remark.slice(0, 197) + '...' : remark;
 }
 
+/** Suffix on the remark of an earlier code that now belongs to another package (see archiveAlternate). */
+const MOVED_TO = /\s*\[moved to ([A-Za-z0-9]+)\]\s*$/;
+
+function formatAlternateRemark(pkg: PackageRecord): string {
+  const suffix = ` [moved to ${pkg.trackingNumber}]`;
+  return format17TrackRemark(pkg).slice(0, 200 - suffix.length).trimEnd() + suffix;
+}
+
+/** The main code an archived earlier code points to, from its "[moved to X]" remark. */
+function movedToTracking(remark: unknown): string | null {
+  return String(remark || '').match(MOVED_TO)?.[1] ?? null;
+}
+
 function parseRemark(remark: unknown): { merchant: string | null; itemSummary: string | null } {
-  const str = String(remark || '').trim();
+  const str = String(remark || '').replace(MOVED_TO, '').trim();
   const match = str.match(/^\[([^\]]+)\]\s*(.*)$/);
   if (match) return { merchant: match[1].trim(), itemSummary: match[2].trim() };
   return { merchant: str ? 'Online Order' : null, itemSummary: str || null };
@@ -375,6 +391,30 @@ export function parseTrackItem(item: TrackItem, options: { archived?: boolean } 
 }
 
 /**
+ * Makes a code's 17TRACK remark match what we know about the package ("[Merchant] Item"), so the
+ * 17TRACK app shows it and a cold-start rehydration can restore merchant and item.
+ */
+async function syncRemark(cookies: string[], trackInfoId: string | undefined, currentRemark: unknown, desired: string): Promise<void> {
+  if (!trackInfoId || !desired || String(currentRemark ?? '') === desired) return;
+  await setRemark(cookies, trackInfoId, desired).catch(() => false);
+}
+
+/**
+ * Gives archived earlier codes of a package the "[moved to X]" remark, so a cold start re-links them
+ * instead of restoring them as separate delivered packages. Active ones are handled in the main loop.
+ */
+async function labelArchivedAlternates(cookies: string[]): Promise<void> {
+  const hasAlternates = getTrackedPackages({ includeDelivered: true }).some((p) => (p.altTrackingNumbers ?? []).length > 0);
+  if (!hasAlternates) return;
+  for (const item of await listTracks(cookies, true)) {
+    const owner = getPackageByAlternateTracking(trackNo(item));
+    if (owner && item.FTrackInfoId) {
+      await syncRemark(cookies, String(item.FTrackInfoId), item.FRemark, formatAlternateRemark(owner));
+    }
+  }
+}
+
+/**
  * Registers any missing tracking numbers, returns status updates for everything in the active list,
  * and archives delivered items so the free account stays under its slot limit.
  * Numbers 17TRACK refuses to add, or lists as invalid, are moved to Misc. Items still being searched
@@ -401,6 +441,9 @@ export async function sync17TrackBuyer(
       if (added.ok) {
         markPackageRegistered(num);
         console.log(`[17TRACK] Added package ${num} to tracking list`);
+        // If 17TRACK returned no ID, the remark is set on the next sync once the code is listed
+        const pkg = getPackageByTracking(num);
+        if (pkg) await syncRemark(cookies, added.trackInfoId, '', format17TrackRemark(pkg));
       } else {
         console.warn(`[17TRACK] 17TRACK could not track ${num} (${added.message}): moving to Misc`);
         markMiscByTracking(num);
@@ -414,6 +457,21 @@ export async function sync17TrackBuyer(
   for (const item of items) {
     const num = trackNo(item);
     if (!num) continue;
+
+    // An earlier code of a package (e.g. the export leg after a handover): label it with the live
+    // code so a cold-start rehydration can re-link it, then archive it so it stops reporting status
+    const owner = requested.has(num) ? null : getPackageByAlternateTracking(num);
+    if (owner) {
+      if (item.FTrackInfoId) {
+        const id = String(item.FTrackInfoId);
+        await setRemark(cookies, id, formatAlternateRemark(owner)).catch(() => false);
+        await archive(cookies, id).catch(() => {
+          // Non-critical: retried on the next sync
+        });
+      }
+      continue;
+    }
+
     const state = trackState(item);
     if (state === 'invalid') {
       // Only a package's primary number moves it; an old handover code going invalid must not
@@ -421,6 +479,10 @@ export async function sync17TrackBuyer(
         console.warn(`[17TRACK] 17TRACK cannot track ${num} (invalid, carrier not detected): moving to Misc`);
       }
       continue;
+    }
+    if (requested.has(num)) {
+      const pkg = getPackageByTracking(num);
+      if (pkg) await syncRemark(cookies, item.FTrackInfoId ? String(item.FTrackInfoId) : undefined, item.FRemark, format17TrackRemark(pkg));
     }
     if (state === 'searching') continue;
     const update = parseTrackItem(item);
@@ -430,6 +492,12 @@ export async function sync17TrackBuyer(
         // Non-critical: retried on the next sync
       });
     }
+  }
+
+  try {
+    await labelArchivedAlternates(cookies);
+  } catch (err) {
+    console.warn('[17TRACK] Could not label archived alternate codes:', err instanceof Error ? err.message : String(err));
   }
   return updates;
 }
@@ -579,8 +647,14 @@ export async function rehydrateFrom17Track(): Promise<{ rehydrated: number }> {
     }
 
     let rehydrated = 0;
+    const alternates: Array<{ alternate: string; primary: string }> = [];
     for (const { item, archived: isArchived } of [...active, ...archived]) {
       if (!trackNo(item)) continue;
+      const movedTo = movedToTracking(item.FRemark);
+      if (movedTo) {
+        alternates.push({ alternate: trackNo(item), primary: movedTo });
+        continue;
+      }
       const update = parseTrackItem(item, { archived: isArchived });
       const state = trackState(item);
       if (hasPackageWithTracking(update.trackingNumber)) {
@@ -591,6 +665,10 @@ export async function rehydrateFrom17Track(): Promise<{ rehydrated: number }> {
         if (!isArchived && state === 'invalid') markMiscByTracking(update.trackingNumber);
         rehydrated++;
       }
+    }
+
+    for (const { alternate, primary } of alternates) {
+      addAlternateTracking(primary, alternate);
     }
 
     if (rehydrated > 0) {

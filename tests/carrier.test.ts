@@ -497,3 +497,167 @@ test('rehydrateFrom17Track restores packages and remarks into empty database on 
   assert.strictEqual(invalidPkg?.isMisc, true);
   assert.strictEqual(invalidPkg?.merchant, 'Alza.cz');
 });
+
+test('sync labels and archives an earlier handover code instead of applying its status', async () => {
+  process.env.SEVENTEENTRACK_EMAIL = 'user@test.com';
+  process.env.SEVENTEENTRACK_PASSWORD = 'password123';
+  for (const [msg, trackingNumber] of [['m1', 'AP00100104770983'], ['m2', 'DR4631417236E']]) {
+    reconcilePackage({
+      threadId: 'th-ali',
+      messageId: msg,
+      receivedAtIso: msg === 'm1' ? '2026-10-28T10:00:00Z' : '2026-10-30T10:00:00Z',
+      shipment: { isShipping: true, orderId: '3077428918307671', trackingNumber, merchant: 'AliExpress', itemSummary: 'DualShock board', status: 'shipped' },
+    });
+  }
+
+  const calls: Array<{ method: string; param: any }> = [];
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url.includes('sign-in-by-password')) {
+      const headers = new Headers();
+      headers.append('set-cookie', 'session=abc123; Path=/');
+      return new Response(JSON.stringify({ code: 0 }), { status: 200, headers });
+    }
+    const body = JSON.parse(String(init?.body ?? '{}'));
+    calls.push({ method: body.method, param: body.param });
+    if (body.method === 'GetTrackInfoList') {
+      return Response.json({
+        Code: 0,
+        Json: [
+          { FTrackInfoId: 'id-ap', FTrackNo: 'AP00100104770983', FTrackStateType: 2, FPackageState: 40 },
+          { FTrackInfoId: 'id-dr', FTrackNo: 'DR4631417236E', FTrackStateType: 2, FPackageState: 10 },
+        ],
+      });
+    }
+    return Response.json({ Code: 0, Json: {} });
+  };
+
+  await syncCarrierStatuses();
+
+  const [pkg] = getAllPackages();
+  assert.strictEqual(pkg.trackingNumber, 'DR4631417236E');
+  assert.strictEqual(pkg.status, 'shipped', 'the old code reporting "delivered" must not move the package');
+  const remark = calls.find((c) => c.method === 'SetTrackRemark' && c.param.TrackInfoId === 'id-ap');
+  assert.strictEqual(remark?.param.Remark, '[AliExpress] DualShock board [moved to DR4631417236E]');
+  assert.ok(calls.some((c) => c.method === 'SetTrackArchived' && c.param.TrackInfoIds[0] === 'id-ap'));
+  assert.ok(!calls.some((c) => c.method === 'SetTrackArchived' && c.param.TrackInfoIds[0] === 'id-dr'));
+});
+
+test('rehydrate re-links an archived "[moved to X]" code as an alternate instead of a new package', async () => {
+  process.env.SEVENTEENTRACK_EMAIL = 'user@test.com';
+  process.env.SEVENTEENTRACK_PASSWORD = 'password123';
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url.includes('sign-in-by-password')) {
+      const headers = new Headers();
+      headers.append('set-cookie', 'session=abc123; Path=/');
+      return new Response(JSON.stringify({ code: 0 }), { status: 200, headers });
+    }
+    const body = JSON.parse(String(init?.body ?? '{}'));
+    if (body.method === 'GetTrackInfoList' && body.param.IsArchived === false) {
+      return Response.json({ Code: 0, Json: [{ FTrackNo: 'DR4631417236E', FRemark: '[AliExpress] DualShock board', FTrackStateType: 2, FPackageState: 10 }] });
+    }
+    if (body.method === 'GetTrackInfoList') {
+      return Response.json({ Code: 0, Json: [{ FTrackNo: 'AP00100104770983', FRemark: '[AliExpress] DualShock board [moved to DR4631417236E]', FPackageState: 40 }] });
+    }
+    return Response.json({ Code: 0, Json: {} });
+  };
+
+  const res = await rehydrateFrom17Track();
+
+  assert.strictEqual(res.rehydrated, 1);
+  const [pkg, ...rest] = getAllPackages();
+  assert.strictEqual(rest.length, 0);
+  assert.strictEqual(pkg.trackingNumber, 'DR4631417236E');
+  assert.deepStrictEqual(pkg.altTrackingNumbers, ['AP00100104770983']);
+  assert.strictEqual(pkg.merchant, 'AliExpress');
+  assert.strictEqual(pkg.itemSummary, 'DualShock board');
+  assert.strictEqual(pkg.status, 'shipped');
+});
+
+function mock17Track(lists: { active: any[]; archived: any[] }, addId?: string) {
+  const calls: Array<{ method: string; param: any }> = [];
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url.includes('sign-in-by-password')) {
+      const headers = new Headers();
+      headers.append('set-cookie', 'session=abc123; Path=/');
+      return new Response(JSON.stringify({ code: 0 }), { status: 200, headers });
+    }
+    const body = JSON.parse(String(init?.body ?? '{}'));
+    calls.push({ method: body.method, param: body.param });
+    if (body.method === 'GetTrackInfoList') {
+      return Response.json({ Code: 0, Json: body.param.IsArchived ? lists.archived : lists.active });
+    }
+    if (body.method === 'AddTrackNo' && addId) {
+      return Response.json({ Code: 0, Json: { Items: [{ FTrackInfoId: addId, FTrackNo: body.param.TrackNos[0] }] } });
+    }
+    return Response.json({ Code: 0, Json: {} });
+  };
+  return calls;
+}
+
+test('regular sync sets the remark on a newly registered code and fixes an outdated one', async () => {
+  process.env.SEVENTEENTRACK_EMAIL = 'user@test.com';
+  process.env.SEVENTEENTRACK_PASSWORD = 'password123';
+  reconcilePackage({
+    threadId: 'th-new', messageId: 'm-new', receivedAtIso: '2026-11-01T10:00:00Z',
+    shipment: { isShipping: true, trackingNumber: 'YT2630200704530542', merchant: 'MCHOSE', itemSummary: 'L7 Wireless Mouse', status: 'shipped' },
+  });
+  reconcilePackage({
+    threadId: 'th-old', messageId: 'm-old', receivedAtIso: '2026-11-01T10:00:00Z',
+    shipment: { isShipping: true, trackingNumber: 'LR296447985NL', merchant: 'AliExpress', itemSummary: 'Baseus 100W charger', status: 'shipped' },
+  });
+
+  const calls = mock17Track(
+    {
+      active: [
+        { FTrackInfoId: 'id-lr', FTrackNo: 'LR296447985NL', FRemark: 'Online Order', FTrackStateType: 2, FPackageState: 10 },
+      ],
+      archived: [],
+    },
+    'id-yt'
+  );
+
+  await syncCarrierStatuses();
+
+  const remarks = calls.filter((c) => c.method === 'SetTrackRemark').map((c) => [c.param.TrackInfoId, c.param.Remark]);
+  assert.deepStrictEqual(remarks.sort(), [
+    ['id-lr', '[AliExpress] Baseus 100W charger'],
+    ['id-yt', '[MCHOSE] L7 Wireless Mouse'],
+  ]);
+
+  // Already correct remarks are left alone
+  const again = mock17Track({
+    active: [
+      { FTrackInfoId: 'id-lr', FTrackNo: 'LR296447985NL', FRemark: '[AliExpress] Baseus 100W charger', FTrackStateType: 2, FPackageState: 10 },
+      { FTrackInfoId: 'id-yt', FTrackNo: 'YT2630200704530542', FRemark: '[MCHOSE] L7 Wireless Mouse', FTrackStateType: 2, FPackageState: 10 },
+    ],
+    archived: [],
+  });
+  await syncCarrierStatuses();
+  assert.ok(!again.some((c) => c.method === 'SetTrackRemark'));
+});
+
+test('regular sync labels an already archived earlier code with "[moved to X]"', async () => {
+  process.env.SEVENTEENTRACK_EMAIL = 'user@test.com';
+  process.env.SEVENTEENTRACK_PASSWORD = 'password123';
+  for (const [msg, trackingNumber, at] of [['m1', 'AP00100104267837', '2026-10-28T10:00:00Z'], ['m2', 'DR4631417236E', '2026-10-30T10:00:00Z']]) {
+    reconcilePackage({
+      threadId: 'th-ali', messageId: msg, receivedAtIso: at,
+      shipment: { isShipping: true, orderId: '3077428918307671', trackingNumber, merchant: 'AliExpress', itemSummary: 'DualShock board', status: 'shipped' },
+    });
+  }
+
+  const calls = mock17Track({
+    active: [{ FTrackInfoId: 'id-dr', FTrackNo: 'DR4631417236E', FRemark: '[AliExpress] DualShock board', FTrackStateType: 2, FPackageState: 10 }],
+    archived: [{ FTrackInfoId: 'id-ap', FTrackNo: 'AP00100104267837', FRemark: '[AliExpress] DualShock board', FPackageState: 40 }],
+  });
+
+  await syncCarrierStatuses();
+
+  const remark = calls.find((c) => c.method === 'SetTrackRemark' && c.param.TrackInfoId === 'id-ap');
+  assert.strictEqual(remark?.param.Remark, '[AliExpress] DualShock board [moved to DR4631417236E]');
+  assert.ok(!calls.some((c) => c.method === 'SetTrackRemark' && c.param.TrackInfoId === 'id-dr'), 'correct remark untouched');
+  assert.strictEqual(getAllPackages()[0].status, 'shipped');
+});

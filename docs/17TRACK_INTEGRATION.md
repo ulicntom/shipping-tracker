@@ -57,5 +57,11 @@ Archived means delivered because this app only archives packages it already cons
   1. register the active tracked packages that aren't in the account yet;
   2. for every listed item (`trackState`): an **invalid** one whose number is a package's primary tracking number moves that package to Misc; one that is still **searching** gets no update, so the package keeps its status; every other item gets its status, event and carrier applied;
   3. archive the delivered ones.
+
+  A listed number that is an **alternate code** of a package (an earlier code after a handover) never updates it. Instead it gets the remark `[Merchant] Item [moved to <main code>]` and is archived.
+
+  **Remarks** stay in sync. A newly registered code gets its `[Merchant] Item` remark straight away, and any listed main code whose remark differs is rewritten, so the database is the source and hand edits in the 17TRACK app get overwritten. When any package has alternate codes, the archived list is read as well, and archived alternates without the `[moved to X]` label get it. That costs one extra paginated call per sync.
+
+  Invalid codes are deliberately **not** archived: a cold start restores archived codes as delivered, which would turn an untrackable Misc order into a delivered package.
 - **Dashboard "17TRACK Sync" / `npm run import:17track`** (`importDbPackagesTo17Track`): registers every tracked package, delivered ones included, sets remarks, and archives delivered ones.
-- **Cold start** (`rehydrateFrom17Track`): on an empty database (e.g. a Render free-tier redeploy), rebuilds packages from the active and archived lists, reading merchant and items back from the remarks. Active items that are invalid come back as Misc orders.
+- **Cold start** (`rehydrateFrom17Track`): on an empty database (e.g. a Render free-tier redeploy), rebuilds packages from the active and archived lists, reading merchant and items back from the remarks. Active items that are invalid come back as Misc orders. Items whose remark ends in `[moved to X]` are re-attached to package X as alternate codes instead of becoming packages of their own.

@@ -116,3 +116,14 @@ export function sameOrderId(a?: string | null, b?: string | null): boolean {
   if (x === y) return true;
   return Math.min(x.length, y.length) >= 15 && (x.startsWith(y) || y.startsWith(x));
 }
+
+/**
+ * Picks a package's main tracking number from all codes seen for it, given oldest first:
+ * the newest one. After a carrier handover the newest code is the one that keeps reporting
+ * (e.g. Česká pošta `DR…` after a Cainiao `AP…` export code). Recency comes from email order
+ * (oldest first) and, when merging rows, from the latest 17TRACK event; no carrier-specific rules.
+ */
+export function choosePrimaryTracking(codesOldestFirst: string[]): string | null {
+  const codes = codesOldestFirst.map((c) => c.trim()).filter(Boolean);
+  return codes.at(-1) ?? null;
+}

@@ -29,11 +29,18 @@ The sync runs at startup, every 30 minutes, after a web Gmail login, and on dema
 
 | Email has… | Matching package found | Result |
 |---|---|---|
-| tracking number already known | by tracking | fill missing order/merchant/carrier, keep the longer item summary, absorb an untracked duplicate of the same order |
-| new tracking number | by order or thread | attach it; the previous code moves to `alt_tracking_numbers`; Misc orders are promoted to Active |
+| tracking number already known (main or alternate) | by tracking | fill missing order/merchant/carrier, keep the longer item summary, merge every other row of the same order into it |
+| new tracking number | by order or thread | it becomes the main code and the previous one moves to `alt_tracking_numbers`; other rows of the order are merged in; Misc orders are promoted to Active |
 | new tracking number | none | new Active package, `shipped` |
 | no tracking number | by order or thread | update note (`last_event_text`) and location; status unchanged |
 | no tracking number | none | new Misc order, `ordered` (skipped when there is neither an order ID nor a merchant) |
+
+Emails are applied oldest first, so "newest code wins" follows the real order of events.
+
+**Merging rows of one order** (`mergeRows`):
+- **Main code:** the newest code, judged by each row's latest carrier event.
+- **Status:** taken from the rows holding that code, plus any manual status on rows that had no tracking code. Statuses from rows whose code became an alternate are dropped; a stale export-leg row is often archived as "delivered".
+- **Everything else:** carrier, events and location come from the main code's row. The item summary keeps the longest text, and the order ID keeps the longest form.
 
 `deduplicateExistingPackages` (`npm run dedupe`) applies the same rules to the whole table, to repair rows created by older versions. It is not part of the regular sync.
 

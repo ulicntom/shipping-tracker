@@ -11,6 +11,7 @@ import {
   isValidOrderId,
   isValidTrackingNumber,
   sameOrderId,
+  choosePrimaryTracking,
 } from './rules.ts';
 
 // ---------------------------------------------------------------------------
@@ -363,41 +364,26 @@ export function reconcilePackage(input: ReconcileInput): PackageRecord {
   if (tracking) {
     const known = findByTracking(tracking);
     if (known) {
-      let summary = known.item_summary;
-      let orderedAt = known.ordered_at_iso;
-      if (orderId && merchant) {
-        const untrackedTwin = findByOrderId(orderId).find(
-          (r) =>
-            r.id !== known.id &&
-            (r.is_misc === 1 || !r.tracking_number) &&
-            isMerchantCompatible(r.merchant, merchant)
-        );
-        if (untrackedTwin) {
-          summary = longer(summary, untrackedTwin.item_summary);
-          orderedAt = orderedAt || untrackedTwin.ordered_at_iso;
-          deletePackage(untrackedTwin.id);
-        }
-      }
       updateRow(known.id, {
         ...touched,
         order_id: mergeOrderId(known.order_id, orderId),
         merchant: known.merchant || merchant,
         carrier: known.carrier || carrier,
-        item_summary: longer(summary, itemSummary),
-        ordered_at_iso: orderedAt,
+        item_summary: longer(known.item_summary, itemSummary),
       });
+      absorbOrderSiblings(known.id, merchant);
       return toRecord(getRow(known.id)!);
     }
 
     const match = findMatch(threadId, orderId, merchant);
     if (match) {
-      const alts = new Set(parseAltTracking(match.alt_tracking_numbers));
-      if (match.tracking_number && match.tracking_number !== tracking) alts.add(match.tracking_number);
+      const codes = trackingCodesOf(match);
+      const primary = choosePrimaryTracking([...codes, tracking])!;
       const promote = match.is_misc === 1 || !isValidTrackingNumber(match.tracking_number);
       updateRow(match.id, {
         ...touched,
-        tracking_number: tracking,
-        alt_tracking_numbers: formatAltTracking([...alts]),
+        tracking_number: primary,
+        alt_tracking_numbers: formatAltTracking([...codes, tracking].filter((c) => c !== primary)),
         order_id: mergeOrderId(match.order_id, orderId),
         merchant: match.merchant || merchant,
         carrier: carrier || match.carrier,
@@ -405,6 +391,7 @@ export function reconcilePackage(input: ReconcileInput): PackageRecord {
         tracker_registered: 0,
         ...(promote ? { is_misc: 0, status: 'shipped' as const } : {}),
       });
+      absorbOrderSiblings(match.id, merchant);
       return toRecord(getRow(match.id)!);
     }
 
@@ -467,50 +454,93 @@ export function reconcilePackage(input: ReconcileInput): PackageRecord {
 // One-off repair: merge duplicates created by older versions of the matcher (npm run dedupe)
 // ---------------------------------------------------------------------------
 
-function mergeTwoRows(target: PackageRow, dup: PackageRow): void {
-  const tracks = [
-    target.tracking_number,
-    dup.tracking_number,
-    ...parseAltTracking(target.alt_tracking_numbers),
-    ...parseAltTracking(dup.alt_tracking_numbers),
-  ]
-    .filter((t): t is string => isValidTrackingNumber(t))
-    .map((t) => t.trim());
-  const primaryTracking = tracks[0] ?? null;
-  const altTracking = formatAltTracking(tracks.filter((t) => t !== primaryTracking));
+/** All tracking codes of a row, oldest first (alternates, then the current primary). */
+function trackingCodesOf(row: PackageRow): string[] {
+  const codes = [...parseAltTracking(row.alt_tracking_numbers)];
+  if (isValidTrackingNumber(row.tracking_number)) codes.push(row.tracking_number!.trim());
+  return codes;
+}
 
-  const status = STATUS_RANKS[dup.status] > STATUS_RANKS[target.status] ? dup.status : target.status;
+function lastActivity(row: PackageRow): string {
+  return row.last_event_time_iso || row.updated_at_iso || '';
+}
 
-  let merchant = target.merchant || dup.merchant;
-  if (isCourierName(merchant)) {
-    const other = dup.merchant || target.merchant;
-    if (other && !isCourierName(other)) merchant = other;
+/**
+ * Merges `dups` into `target` (one parcel seen under several rows) and deletes them.
+ * The main tracking code is chosen with choosePrimaryTracking; status, carrier and the carrier
+ * event history come from the row that owned that code, so a stale export-leg row (often archived
+ * as delivered in 17TRACK) cannot overwrite the live parcel.
+ */
+function mergeRows(target: PackageRow, dups: PackageRow[]): void {
+  if (dups.length === 0) return;
+  const rows = [target, ...dups];
+  const byActivity = [...rows].sort((a, b) => lastActivity(a).localeCompare(lastActivity(b)));
+  const codes: string[] = [];
+  for (const code of byActivity.flatMap(trackingCodesOf)) {
+    if (!codes.some((c) => c.toUpperCase() === code.toUpperCase())) codes.push(code);
   }
+  const primary = choosePrimaryTracking(codes);
+  const isPrimaryOwner = (r: PackageRow) => Boolean(primary && r.tracking_number?.trim().toUpperCase() === primary.toUpperCase());
+  const owners = rows.filter(isPrimaryOwner);
+  const owner = owners.find((r) => r.last_event_time_iso) ?? owners[0] ?? target;
+  // Status: the live code's rows plus manual statuses on untracked rows; rows whose code became an
+  // alternate are ignored (their 17TRACK entry is stale or archived)
+  const statusRows = rows.filter((r) => isPrimaryOwner(r) || trackingCodesOf(r).length === 0);
+  const status = (statusRows.length ? statusRows : [owner])
+    .map((r) => r.status)
+    .reduce((a, b) => (STATUS_RANKS[b] > STATUS_RANKS[a] ? b : a));
 
-  const orderIds = [target.order_id, dup.order_id].filter((o): o is string => isValidOrderId(o));
-  const orderId = orderIds.sort((a, b) => b.length - a.length)[0] ?? null;
+  let merchant = rows.map((r) => r.merchant).find((m) => m && !isCourierName(m)) ?? target.merchant ?? null;
+  merchant = merchant || rows.map((r) => r.merchant).find(Boolean) || null;
 
-  deletePackage(dup.id);
+  const orderId = rows
+    .map((r) => r.order_id)
+    .filter((o): o is string => isValidOrderId(o))
+    .sort((a, b) => b.length - a.length)[0] ?? null;
+
+  const pick = <K extends keyof PackageRow>(key: K): PackageRow[K] | null =>
+    owner[key] ?? rows.map((r) => r[key]).find((v) => v !== null && v !== undefined && v !== '') ?? null;
+
+  for (const dup of dups) deletePackage(dup.id);
   const merged: PackageFields = {
-    tracking_number: primaryTracking,
-    alt_tracking_numbers: altTracking,
+    tracking_number: primary,
+    alt_tracking_numbers: formatAltTracking(codes.filter((c) => c !== primary)),
     order_id: orderId,
-    carrier: target.carrier || dup.carrier,
     merchant,
-    item_summary: longer(target.item_summary, dup.item_summary),
+    carrier: pick('carrier'),
+    item_summary: rows.map((r) => r.item_summary).reduce((a, b) => longer(a, b), null as string | null),
     status,
-    latest_location: target.latest_location || dup.latest_location,
-    last_event_text: target.last_event_text || dup.last_event_text,
-    last_event_time_iso: target.last_event_time_iso || dup.last_event_time_iso,
-    events_json: target.events_json || dup.events_json,
+    is_misc: primary ? owner.is_misc : Math.min(...rows.map((r) => r.is_misc)),
+    tracker_registered: owner.tracker_registered,
+    latest_location: pick('latest_location'),
+    last_event_text: pick('last_event_text'),
+    last_event_time_iso: pick('last_event_time_iso'),
+    events_json: pick('events_json'),
+    estimated_delivery_iso: pick('estimated_delivery_iso'),
+    ordered_at_iso: rows.map((r) => r.ordered_at_iso).filter(Boolean).sort()[0] ?? null,
+    thread_id: target.thread_id || pick('thread_id') || '',
   };
   updateRow(target.id, merged);
   Object.assign(target, merged);
 }
 
 /**
+ * One order from one merchant is one parcel: folds every other row with the same order ID
+ * (see sameOrderId) and a compatible merchant into `targetId`.
+ */
+function absorbOrderSiblings(targetId: number, merchant: string | null): void {
+  const target = getRow(targetId);
+  if (!target?.order_id) return;
+  const m = target.merchant || merchant;
+  const siblings = findByOrderId(target.order_id).filter(
+    (r) => r.id !== target.id && isMerchantCompatible(r.merchant, m)
+  );
+  mergeRows(target, siblings);
+}
+
+/**
  * Scans the whole table and merges rows that are the same package: same tracking number, or the same
- * order (see sameOrderId) from compatible merchants without conflicting tracking numbers.
+ * order (see sameOrderId) from compatible merchants.
  * Not part of the regular sync (reconcilePackage applies these rules to new emails); run it with
  * `npm run dedupe` to repair data created by older versions.
  */
@@ -540,13 +570,14 @@ export function deduplicateExistingPackages(): { merged: number } {
     byTracking.set(key, [...(byTracking.get(key) ?? []), r]);
   }
   for (const group of byTracking.values()) {
-    const [target, ...dups] = group.sort(preferring('order_id'));
-    for (const dup of dups) {
-      if (!isMerchantCompatible(target.merchant, dup.merchant)) continue;
-      if (target.order_id && dup.order_id && !sameOrderId(target.order_id, dup.order_id)) continue;
-      mergeTwoRows(target, dup);
-      mergedCount++;
-    }
+    const [target, ...rest] = group.sort(preferring('order_id'));
+    const dups = rest.filter(
+      (dup) =>
+        isMerchantCompatible(target.merchant, dup.merchant) &&
+        !(target.order_id && dup.order_id && !sameOrderId(target.order_id, dup.order_id))
+    );
+    mergeRows(target, dups);
+    mergedCount += dups.length;
   }
 
   // 2. Same order ID (including long-ID prefixes)
@@ -558,20 +589,10 @@ export function deduplicateExistingPackages(): { merged: number } {
     else groups.push([r]);
   }
   for (const group of groups) {
-    const [target, ...dups] = group.sort(preferring('tracking_number'));
-    for (const dup of dups) {
-      if (!isMerchantCompatible(target.merchant, dup.merchant)) continue;
-      // Two different live tracking numbers = two parcels of one order: keep both
-      const tTrack = target.tracking_number?.trim().toUpperCase();
-      const dTrack = dup.tracking_number?.trim().toUpperCase();
-      if (tTrack && dTrack && tTrack !== dTrack) {
-        const tAlts = parseAltTracking(target.alt_tracking_numbers).map((t) => t.toUpperCase());
-        const dAlts = parseAltTracking(dup.alt_tracking_numbers).map((t) => t.toUpperCase());
-        if (!tAlts.includes(dTrack) && !dAlts.includes(tTrack)) continue;
-      }
-      mergeTwoRows(target, dup);
-      mergedCount++;
-    }
+    const [target, ...rest] = group.sort(preferring('tracking_number'));
+    const dups = rest.filter((dup) => isMerchantCompatible(target.merchant, dup.merchant));
+    mergeRows(target, dups);
+    mergedCount += dups.length;
   }
 
   return { merged: mergedCount };
@@ -660,6 +681,8 @@ export function markPackageRegistered(trackingNumber: string): void {
 export function updatePackageFromCarrier(update: CarrierWebhookUpdate): boolean {
   const existing = findByTracking(update.trackingNumber);
   if (!existing) return false;
+  // An earlier/alternate code (e.g. the export leg after a handover) must not drive the package
+  if (existing.tracking_number?.trim().toUpperCase() !== update.trackingNumber.trim().toUpperCase()) return false;
 
   const status = existing.status === 'delivered' ? 'delivered' : update.status;
   getDb().prepare(`
@@ -710,4 +733,26 @@ export function insertFromCarrier(
 
 export function hasPackageWithTracking(trackingNumber: string): boolean {
   return findByTracking(trackingNumber) !== undefined;
+}
+
+/** The package whose main tracking number is `trackingNumber` (not an alternate), if any. */
+export function getPackageByTracking(trackingNumber: string): PackageRecord | null {
+  const row = findByTracking(trackingNumber);
+  if (!row || row.tracking_number?.trim().toUpperCase() !== trackingNumber.trim().toUpperCase()) return null;
+  return toRecord(row);
+}
+
+/** The package that lists `trackingNumber` as an earlier/alternate code, if any. */
+export function getPackageByAlternateTracking(trackingNumber: string): PackageRecord | null {
+  const row = findByTracking(trackingNumber);
+  if (!row || row.tracking_number?.trim().toUpperCase() === trackingNumber.trim().toUpperCase()) return null;
+  return toRecord(row);
+}
+
+/** Records `alternate` as an earlier code of the package whose main code is `primary`. */
+export function addAlternateTracking(primary: string, alternate: string): boolean {
+  const row = findByTracking(primary);
+  if (!row || findByTracking(alternate)) return false;
+  updateRow(row.id, { alt_tracking_numbers: formatAltTracking([...parseAltTracking(row.alt_tracking_numbers), alternate]) });
+  return true;
 }

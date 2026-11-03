@@ -9,6 +9,7 @@ import {
   updatePackageFromCarrier,
   deduplicateExistingPackages,
   getDb,
+  insertFromCarrier,
 } from '../src/db.ts';
 import { extractWithRegex } from '../src/extractor.ts';
 
@@ -665,4 +666,55 @@ test('deduplicateExistingPackages never lets an exception outrank delivered', ()
   assert.strictEqual(all.length, 1);
   assert.strictEqual(all[0].status, 'delivered');
   assert.strictEqual(all[0].orderId, 'UQ-123456');
+});
+
+test('one order with several tracking codes (cold-start rows + AliExpress email) becomes one package', () => {
+  // Cold-start rehydration created one row per 17TRACK code, without order IDs
+  const stale = { status: 'delivered' as const, updatedAtIso: '2026-10-28T08:00:00.000Z' };
+  insertFromCarrier({ trackingNumber: 'AP00100104267837', ...stale, lastEventTimeIso: '2026-10-27T08:00:00.000Z' }, { merchant: 'AliExpress', itemSummary: '1-10PC For DualShock 4 USB Type C Ch...' });
+  insertFromCarrier({ trackingNumber: 'AP00100104770983', status: 'shipped', lastEventTimeIso: '2026-10-29T08:00:00.000Z', updatedAtIso: '2026-10-29T08:00:00.000Z' }, { merchant: 'AliExpress', itemSummary: '1-10PC For DualShock 4 USB Type C Charging Port' });
+  insertFromCarrier({ trackingNumber: 'DR4631417236E', status: 'shipped', lastEventTimeIso: '2026-11-03T11:38:00.000Z', updatedAtIso: '2026-11-03T11:38:00.000Z', lastEventText: 'Import customs clearance complete' }, { merchant: 'AliExpress', itemSummary: '1-10PC For DualShock 4 USB Type C Ch... Green BoardCable 040' });
+  assert.strictEqual(getAllPackages().length, 3);
+
+  // One AliExpress email lists all three codes for the order
+  for (const trackingNumber of ['AP00100104267837', 'AP00100104770983', 'DR4631417236E']) {
+    reconcilePackage({
+      threadId: 'th-ali',
+      messageId: 'msg-ali',
+      receivedAtIso: '2026-11-03T11:38:00.000Z',
+      shipment: { isShipping: true, orderId: '3077428918307671', trackingNumber, merchant: 'AliExpress', status: 'shipped' },
+    });
+  }
+
+  const all = getAllPackages();
+  assert.strictEqual(all.length, 1);
+  const [pkg] = all;
+  assert.strictEqual(pkg.trackingNumber, 'DR4631417236E', 'code with the latest carrier event is the main one');
+  assert.deepStrictEqual([...pkg.altTrackingNumbers!].sort(), ['AP00100104267837', 'AP00100104770983']);
+  assert.strictEqual(pkg.orderId, '3077428918307671');
+  assert.strictEqual(pkg.status, 'shipped', 'a stale/archived earlier code must not make it delivered');
+  assert.strictEqual(pkg.itemSummary, '1-10PC For DualShock 4 USB Type C Ch... Green BoardCable 040');
+
+  // A later email repeating an old code changes nothing
+  reconcilePackage({
+    threadId: 'th-ali-2',
+    messageId: 'msg-ali-2',
+    receivedAtIso: '2026-11-04T09:00:00.000Z',
+    shipment: { isShipping: true, orderId: '3077428918307671', trackingNumber: 'AP00100104267837', merchant: 'AliExpress', status: 'shipped' },
+  });
+  assert.strictEqual(getAllPackages().length, 1);
+  assert.strictEqual(getAllPackages()[0].trackingNumber, 'DR4631417236E');
+});
+
+test('npm run dedupe folds existing same-order rows into one package', () => {
+  const db = getDb();
+  db.prepare("INSERT INTO packages (order_id, tracking_number, merchant, status, last_event_time_iso) VALUES ('3077428918307671', 'AP00100104267837', 'AliExpress', 'delivered', '2026-10-27T08:00:00Z')").run();
+  db.prepare("INSERT INTO packages (order_id, tracking_number, merchant, status, last_event_time_iso) VALUES ('3077428918307671', 'AP00100104770983', 'AliExpress', 'shipped', '2026-10-29T08:00:00Z')").run();
+  db.prepare("INSERT INTO packages (order_id, tracking_number, merchant, status, last_event_time_iso) VALUES ('3077428918307671', 'DR4631417236E', 'AliExpress', 'shipped', '2026-11-03T11:38:00Z')").run();
+
+  assert.strictEqual(deduplicateExistingPackages().merged, 2);
+  const [pkg, ...rest] = getAllPackages();
+  assert.strictEqual(rest.length, 0);
+  assert.strictEqual(pkg.trackingNumber, 'DR4631417236E');
+  assert.strictEqual(pkg.status, 'shipped');
 });

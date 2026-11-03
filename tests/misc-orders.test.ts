@@ -8,6 +8,7 @@ import {
   getPackageById,
   setPackageTrackingNumber,
   deletePackage,
+  getDb,
 } from '../src/db.ts';
 import { createServer } from '../src/server.ts';
 import type { AddressInfo } from 'node:net';
@@ -160,4 +161,27 @@ test('dashboard renders Active, Misc / Manual, and Delivered sections cleanly', 
   assert.ok(html.includes('1x LED žárovka Tesla'), 'Misc item displayed');
   assert.ok(html.includes('PIN: 1234 pro vyzvednutí'), 'Email update note displayed in Misc table');
   assert.ok(html.includes('+ Track'), '+ Track button rendered for misc items');
+});
+
+test('"+ Track" keeps the replaced (invalid) code as an alternate', () => {
+  const pkg = reconcilePackage({
+    threadId: 'th-alza-box',
+    messageId: 'msg-alza-box',
+    receivedAtIso: '2026-11-01T10:00:00.000Z',
+    shipment: { isShipping: true, orderId: '1066044082', trackingNumber: 'ALZA12345678', merchant: 'Alza.cz', status: 'shipped' },
+  });
+  // 17TRACK could not track the code → Misc
+  getDb().prepare('UPDATE packages SET is_misc = 1 WHERE id = ?').run(pkg.id!);
+
+  assert.strictEqual(setPackageTrackingNumber(pkg.id!, 'Z1234567890'), true);
+  const updated = getPackageById(pkg.id!)!;
+  assert.strictEqual(updated.trackingNumber, 'Z1234567890');
+  assert.deepStrictEqual(updated.altTrackingNumbers, ['ALZA12345678']);
+  assert.strictEqual(updated.isMisc, false);
+
+  // Re-assigning the old code swaps them back without duplicating
+  assert.strictEqual(setPackageTrackingNumber(pkg.id!, 'ALZA12345678'), true);
+  const swapped = getPackageById(pkg.id!)!;
+  assert.strictEqual(swapped.trackingNumber, 'ALZA12345678');
+  assert.deepStrictEqual(swapped.altTrackingNumbers, ['Z1234567890']);
 });

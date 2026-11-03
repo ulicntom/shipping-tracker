@@ -645,21 +645,28 @@ export function markMiscByTracking(trackingNumber: string): boolean {
   return row ? setPackageMisc(row.id, true) : false;
 }
 
-/** Assigns a tracking number by hand (UI "+ Track"), promoting a Misc order to Active. */
+/**
+ * Assigns a tracking number by hand (UI "+ Track"), promoting a Misc order to Active. A replaced
+ * code is kept as an alternate, so sync archives it in 17TRACK ("[moved to X]") instead of it
+ * coming back as a separate package after a cold start.
+ */
 export function setPackageTrackingNumber(id: number, trackingNumber: string): boolean {
   if (!isValidTrackingNumber(trackingNumber)) return false;
   const clean = trackingNumber.trim();
   const owner = findByTracking(clean);
   if (owner && owner.id !== id) return false;
-  return (
-    getDb()
-      .prepare(`
-        UPDATE packages SET
-          tracking_number = ?, is_misc = 0, status = 'shipped', tracker_registered = 0, updated_at_iso = ?
-        WHERE id = ?
-      `)
-      .run(clean, new Date().toISOString(), id).changes > 0
-  );
+  const row = getRow(id);
+  if (!row) return false;
+  const alternates = trackingCodesOf(row).filter((c) => c.toUpperCase() !== clean.toUpperCase());
+  updateRow(id, {
+    tracking_number: clean,
+    alt_tracking_numbers: formatAltTracking(alternates),
+    is_misc: 0,
+    status: 'shipped',
+    tracker_registered: 0,
+    updated_at_iso: new Date().toISOString(),
+  });
+  return true;
 }
 
 export function deletePackage(id: number): boolean {

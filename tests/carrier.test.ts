@@ -1,12 +1,13 @@
 import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert';
-import { initDb, closeDb, reconcilePackage, getAllPackages } from '../src/db.ts';
+import { initDb, closeDb, reconcilePackage, getAllPackages, format17TrackRemark } from '../src/db.ts';
 import {
   rsaEncryptPassword,
   login17TrackBuyer,
   sync17TrackBuyer,
   syncCarrierStatuses,
   reset17TrackBuyerSession,
+  importDbPackagesTo17Track,
 } from '../src/carrier.ts';
 
 const originalFetch = globalThis.fetch;
@@ -87,6 +88,7 @@ test('sync17TrackBuyer registers untracked packages, parses updates, and archive
       if (body.method === 'GetTrackInfoList') {
         const mockPackages = [
           {
+            FTrackInfoId: 'id-yt263',
             FTrackNo: 'YT2630200704530542',
             FPackageState: 10,
             FFirstCarrierName: 'YunExpress',
@@ -98,6 +100,7 @@ test('sync17TrackBuyer registers untracked packages, parses updates, and archive
             }),
           },
           {
+            FTrackInfoId: 'id-dr463',
             FTrackNo: 'DR4631417236E',
             FPackageState: 40,
             FFirstCarrierName: 'Česká pošta',
@@ -131,10 +134,10 @@ test('sync17TrackBuyer registers untracked packages, parses updates, and archive
     'secret'
   );
 
-  // Assert NEW123456 was registered
+  // Assert NEW123456 was registered with TrackNos array
   const addCall = apiCalls.find((c) => c.method === 'AddTrackNo');
   assert.ok(addCall);
-  assert.strictEqual(addCall.param.TrackNo, 'NEW123456');
+  assert.deepStrictEqual(addCall.param.TrackNos, ['NEW123456']);
 
   // Assert updates were parsed
   assert.strictEqual(updates.length, 2);
@@ -152,11 +155,144 @@ test('sync17TrackBuyer registers untracked packages, parses updates, and archive
   assert.strictEqual(drUpdate.carrier, 'Česká pošta');
   assert.strictEqual(drUpdate.status, 'delivered');
 
-  // Assert delivered package was archived to keep under 40-quota
+  // Assert delivered package was archived with TrackInfoIds array
   const archiveCall = apiCalls.find((c) => c.method === 'SetTrackArchived');
   assert.ok(archiveCall);
-  assert.strictEqual(archiveCall.param.TrackNo, 'DR4631417236E');
-  assert.strictEqual(archiveCall.param.IsArchived, true);
+  assert.deepStrictEqual(archiveCall.param.TrackInfoIds, ['id-dr463']);
+});
+
+test('format17TrackRemark formats clean labels and enforces 200 character limit', () => {
+  // With merchant and item summary
+  const r1 = format17TrackRemark({
+    merchant: 'AliExpress',
+    itemSummary: 'Baseus 100W Mini Fast Charger',
+  });
+  assert.strictEqual(r1, '[AliExpress] Baseus 100W Mini Fast Charger');
+
+  // With merchant and order ID (no item summary)
+  const r2 = format17TrackRemark({
+    merchant: 'MCHOSE',
+    orderId: '102456',
+  });
+  assert.strictEqual(r2, '[MCHOSE] Order #102456');
+
+  // Long text truncated to 200 chars
+  const longText = 'A'.repeat(300);
+  const r3 = format17TrackRemark({
+    merchant: 'Store',
+    itemSummary: longText,
+  });
+  assert.ok(r3.length <= 200);
+  assert.ok(r3.endsWith('...'));
+
+  // Strips newlines
+  const r4 = format17TrackRemark({
+    merchant: 'Store\nName',
+    itemSummary: 'Line1\nLine2\r\nLine3',
+  });
+  assert.strictEqual(r4, '[Store Name] Line1 Line2 Line3');
+});
+
+test('importDbPackagesTo17Track registers, tags remarks, archives delivered, and marks registered in SQLite', async () => {
+  process.env.SEVENTEENTRACK_EMAIL = 'user@example.com';
+  process.env.SEVENTEENTRACK_PASSWORD = 'password123';
+
+  // Seed two packages: one active (shipped), one delivered
+  reconcilePackage({
+    threadId: 'th-import-1',
+    messageId: 'msg-import-1',
+    receivedAtIso: '2026-10-20T10:00:00.000Z',
+    shipment: {
+      isShipping: true,
+      trackingNumber: 'TRACK_ACTIVE_1',
+      merchant: 'AliExpress',
+      itemSummary: 'Fast Charger',
+      status: 'shipped',
+    },
+  });
+
+  reconcilePackage({
+    threadId: 'th-import-2',
+    messageId: 'msg-import-2',
+    receivedAtIso: '2026-10-21T10:00:00.000Z',
+    shipment: {
+      isShipping: true,
+      trackingNumber: 'TRACK_DELIVERED_2',
+      merchant: 'Uniqlo',
+      itemSummary: 'Socks & Chinos',
+      status: 'delivered',
+    },
+  });
+
+  const apiCalls: Array<{ method: string; param: any }> = [];
+
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url.includes('sign-in-by-password')) {
+      const headers = new Headers();
+      headers.append('set-cookie', 'session=abc123; Path=/');
+      return new Response(JSON.stringify({ code: 0 }), { status: 200, headers });
+    }
+
+    if (url.includes('orderapi/call')) {
+      const body = JSON.parse(String(init?.body ?? '{}'));
+      apiCalls.push({ method: body.method, param: body.param });
+
+      if (body.method === 'GetTrackInfoList') {
+        // Return empty initially for active list
+        return new Response(JSON.stringify({ Code: 0, Json: [] }), { status: 200 });
+      }
+
+      if (body.method === 'AddTrackNo') {
+        const num = body.param?.TrackNos?.[0];
+        const fakeId = 'id-' + num;
+        return new Response(
+          JSON.stringify({
+            Code: 0,
+            Json: {
+              Items: [{ FTrackInfoId: fakeId, FTrackNo: num }],
+            },
+          }),
+          { status: 200 }
+        );
+      }
+
+      if (body.method === 'SetTrackRemark') {
+        return new Response(JSON.stringify({ Code: 0, Json: {} }), { status: 200 });
+      }
+
+      if (body.method === 'SetTrackArchived') {
+        return new Response(JSON.stringify({ Code: 0, Json: {} }), { status: 200 });
+      }
+    }
+
+    return new Response('{}', { status: 200 });
+  };
+
+  const importResult = await importDbPackagesTo17Track({ includeDelivered: true });
+
+  assert.strictEqual(importResult.total, 2);
+  assert.strictEqual(importResult.registered, 2);
+  assert.strictEqual(importResult.remarksUpdated, 2);
+  assert.strictEqual(importResult.archived, 1);
+  assert.strictEqual(importResult.errors.length, 0);
+
+  // Verify remarks were formatted properly
+  const remarkCalls = apiCalls.filter((c) => c.method === 'SetTrackRemark');
+  assert.strictEqual(remarkCalls.length, 2);
+  assert.ok(remarkCalls.some((c) => c.param.Remark === '[AliExpress] Fast Charger'));
+  assert.ok(remarkCalls.some((c) => c.param.Remark === '[Uniqlo] Socks & Chinos'));
+
+  // Verify delivered package was archived
+  const archiveCalls = apiCalls.filter((c) => c.method === 'SetTrackArchived');
+  assert.strictEqual(archiveCalls.length, 1);
+  assert.deepStrictEqual(archiveCalls[0].param.TrackInfoIds, ['id-TRACK_DELIVERED_2']);
+
+  // Verify trackerRegistered is 1 in SQLite
+  const allPkgs = getAllPackages();
+  assert.strictEqual(allPkgs.length, 2);
+  assert.strictEqual(allPkgs[0].trackerRegistered, 1);
+  assert.strictEqual(allPkgs[1].trackerRegistered, 1);
 });
 
 test('syncCarrierStatuses updates active packages from 17TRACK consumer account', async () => {

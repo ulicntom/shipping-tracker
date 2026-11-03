@@ -684,6 +684,87 @@ export function getUnregisteredPackages(): Array<{ id: number; tracking_number: 
   `).all() as unknown as Array<{ id: number; tracking_number: string; carrier: string | null }>;
 }
 
+export interface TrackedPackageExport {
+  id: number;
+  trackingNumber: string;
+  carrier: string | null;
+  merchant: string | null;
+  itemSummary: string | null;
+  orderId: string | null;
+  status: PackageStatus;
+  trackerRegistered: number;
+}
+
+export function format17TrackRemark(pkg: {
+  merchant?: string | null;
+  itemSummary?: string | null;
+  orderId?: string | null;
+}): string {
+  const merchant = (pkg.merchant || '').trim();
+  const summary = (pkg.itemSummary || '').trim();
+  const orderId = (pkg.orderId || '').trim();
+
+  let remark = '';
+  if (merchant && summary) {
+    remark = `[${merchant}] ${summary}`;
+  } else if (merchant && orderId) {
+    remark = `[${merchant}] Order #${orderId}`;
+  } else if (summary) {
+    remark = summary;
+  } else if (orderId) {
+    remark = `Order #${orderId}`;
+  } else if (merchant) {
+    remark = merchant;
+  }
+
+  // Remove control characters/newlines and limit to 200 chars (17TRACK max limit)
+  remark = remark.replace(/[\r\n\t]+/g, ' ').trim();
+  if (remark.length > 200) {
+    remark = remark.slice(0, 197) + '...';
+  }
+  return remark;
+}
+
+export function getTrackedPackagesForExport(includeDelivered = true): TrackedPackageExport[] {
+  const db = getDb();
+  const query = includeDelivered
+    ? `
+      SELECT id, tracking_number, carrier, merchant, item_summary, order_id, status, tracker_registered
+      FROM packages
+      WHERE tracking_number IS NOT NULL AND tracking_number != ''
+      ORDER BY id ASC
+    `
+    : `
+      SELECT id, tracking_number, carrier, merchant, item_summary, order_id, status, tracker_registered
+      FROM packages
+      WHERE tracking_number IS NOT NULL AND tracking_number != ''
+        AND status != 'delivered'
+      ORDER BY id ASC
+    `;
+
+  const rows = db.prepare(query).all() as Array<{
+    id: number;
+    tracking_number: string;
+    carrier: string | null;
+    merchant: string | null;
+    item_summary: string | null;
+    order_id: string | null;
+    status: PackageStatus;
+    tracker_registered: number;
+  }>;
+
+  return rows.map((r) => ({
+    id: r.id,
+    trackingNumber: r.tracking_number,
+    carrier: r.carrier,
+    merchant: r.merchant,
+    itemSummary: r.item_summary,
+    orderId: r.order_id,
+    status: r.status,
+    trackerRegistered: r.tracker_registered ?? 0,
+  }));
+}
+
 export function getActiveTrackedPackages(): Array<{ id: number; tracking_number: string; carrier: string | null; status: PackageStatus }> {
   const db = getDb();
   return db.prepare(`

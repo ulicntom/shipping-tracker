@@ -9,7 +9,7 @@ import {
 } from './db.ts';
 import { getValidAccessToken, fetchUnreadShippingEmails } from './gmail.ts';
 import { extractShipment, extractShipments, getCarrierTrackingUrl } from './extractor.ts';
-import { syncCarrierStatuses } from './carrier.ts';
+import { syncCarrierStatuses, importDbPackagesTo17Track } from './carrier.ts';
 import type { PackageRecord, PackageStatus, TrackingCheckpoint } from './types.ts';
 
 let isSyncing = false;
@@ -446,7 +446,8 @@ function renderDashboardHtml(packages: PackageRecord[]): string {
           <div>
             <h1>Package Tracker</h1>
           </div>
-          <div>
+          <div style="display: flex; gap: 8px;">
+            <button id="sync-17track-btn" class="action-btn" onclick="trigger17TrackSync(this)" style="font-weight: 500;">↗ 17TRACK Sync</button>
             <button id="sync-btn" onclick="triggerSync(this)">↻ Sync Now</button>
           </div>
         </header>
@@ -469,6 +470,27 @@ function renderDashboardHtml(packages: PackageRecord[]): string {
         </section>
 
         <script>
+          async function trigger17TrackSync(btn) {
+            btn.disabled = true;
+            const original = btn.textContent;
+            btn.textContent = 'Syncing 17TRACK...';
+            try {
+              const res = await fetch('/api/sync-17track', { method: 'POST' });
+              const data = await res.json();
+              if (res.ok && data.success) {
+                alert('17TRACK Sync complete! Registered: ' + data.registered + ', Remarks: ' + data.remarksUpdated + ', Archived: ' + data.archived);
+                window.location.reload();
+              } else {
+                alert('17TRACK Sync failed: ' + (data.error || 'Unknown error'));
+              }
+            } catch (err) {
+              alert('17TRACK Sync error: ' + err.message);
+            } finally {
+              btn.disabled = false;
+              btn.textContent = original;
+            }
+          }
+
           async function triggerSync(btn) {
             btn.disabled = true;
             btn.textContent = 'Syncing...';
@@ -563,6 +585,19 @@ export function createServer(): http.Server {
     if (req.method === 'POST' && reqUrl.pathname === '/api/sync') {
       try {
         const result = await syncPipeline();
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: true, ...result }));
+      } catch (err) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: false, error: err instanceof Error ? err.message : String(err) }));
+      }
+      return;
+    }
+
+    // POST /api/sync-17track -> Manual 17TRACK account import / sync
+    if (req.method === 'POST' && reqUrl.pathname === '/api/sync-17track') {
+      try {
+        const result = await importDbPackagesTo17Track({ includeDelivered: true });
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ success: true, ...result }));
       } catch (err) {

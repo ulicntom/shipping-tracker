@@ -8,6 +8,7 @@
   "scripts": {
     "start": "node --experimental-strip-types --dns-result-order=ipv4first --env-file-if-exists=.env src/server.ts",
     "sync": "node --experimental-strip-types --dns-result-order=ipv4first --env-file-if-exists=.env -e 'import { syncPipeline } from \"./src/server.ts\"; await syncPipeline();'",
+    "import:17track": "node --experimental-strip-types --dns-result-order=ipv4first --env-file-if-exists=.env -e 'import { importDbPackagesTo17Track } from \"./src/carrier.ts\"; const res = await importDbPackagesTo17Track(); console.log(\"[17TRACK IMPORT] Result:\", res);'",
     "auth": "node --experimental-strip-types --dns-result-order=ipv4first --env-file-if-exists=.env src/auth-cli.ts",
     "test": "node --experimental-strip-types --env-file-if-exists=.env --test tests/**/*.test.ts",
     "typecheck": "tsc --noEmit",

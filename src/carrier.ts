@@ -1,7 +1,13 @@
 import crypto from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { CarrierWebhookUpdate, PackageStatus, TrackingCheckpoint } from './types.ts';
-import { getActiveTrackedPackages, updatePackageFromCarrier } from './db.ts';
+import {
+  getActiveTrackedPackages,
+  getTrackedPackagesForExport,
+  format17TrackRemark,
+  markPackageRegistered,
+  updatePackageFromCarrier,
+} from './db.ts';
 
 const PUBLIC_KEY_PEM = `-----BEGIN PUBLIC KEY-----
 MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA0Y5iQN3VNofXPtZXYZe9
@@ -159,6 +165,188 @@ export async function call17TrackBuyerOrderApi(
   return res.json() as Promise<{ Code: number; Message?: string; Json?: any }>;
 }
 
+export interface Import17TrackResult {
+  total: number;
+  registered: number;
+  remarksUpdated: number;
+  archived: number;
+  skipped: number;
+  errors: string[];
+}
+
+export async function set17TrackRemark(
+  trackInfoId: string,
+  remark: string,
+  cookies: string[]
+): Promise<boolean> {
+  if (!trackInfoId || !remark) return false;
+  try {
+    const res = await call17TrackBuyerOrderApi(
+      'SetTrackRemark',
+      { TrackInfoId: trackInfoId, Remark: remark.slice(0, 200) },
+      cookies
+    );
+    return res.Code === 0;
+  } catch (err) {
+    console.warn(`[17TRACK] Failed to set remark on ${trackInfoId}:`, err instanceof Error ? err.message : String(err));
+    return false;
+  }
+}
+
+export async function importDbPackagesTo17Track(options: {
+  includeDelivered?: boolean;
+} = { includeDelivered: true }): Promise<Import17TrackResult> {
+  const email = process.env.SEVENTEENTRACK_EMAIL;
+  const pass = process.env.SEVENTEENTRACK_PASSWORD;
+
+  if (!email || !pass) {
+    throw new Error('SEVENTEENTRACK_EMAIL and SEVENTEENTRACK_PASSWORD are required to import into 17TRACK.');
+  }
+
+  const packagesToImport = getTrackedPackagesForExport(options.includeDelivered ?? true);
+  const result: Import17TrackResult = {
+    total: packagesToImport.length,
+    registered: 0,
+    remarksUpdated: 0,
+    archived: 0,
+    skipped: 0,
+    errors: [],
+  };
+
+  if (packagesToImport.length === 0) {
+    return result;
+  }
+
+  if (!cachedCookies || Date.now() - lastLoginTimeMs > SESSION_TTL_MS) {
+    await login17TrackBuyer(email, pass);
+  }
+  const cookies = cachedCookies!;
+
+  // 1. Fetch current active packages in 17TRACK account
+  const activeRes = await call17TrackBuyerOrderApi(
+    'GetTrackInfoList',
+    { IsArchived: false, Page: 1, PerPage: 50 },
+    cookies
+  );
+  const activeItems: any[] = typeof activeRes.Json === 'string' ? JSON.parse(activeRes.Json) : activeRes.Json ?? [];
+
+  let archivedItems: any[] = [];
+  try {
+    const archRes = await call17TrackBuyerOrderApi(
+      'GetTrackInfoList',
+      { IsArchived: true, Page: 1, PerPage: 50 },
+      cookies
+    );
+    archivedItems = typeof archRes.Json === 'string' ? JSON.parse(archRes.Json) : archRes.Json ?? [];
+  } catch {
+    // Non-critical if archived list cannot be fetched
+  }
+
+  const existingMap = new Map<string, { trackInfoId: string; remark?: string; isArchived: boolean }>();
+  for (const item of activeItems) {
+    const code = String(item.FTrackNo || item.trackNo || item.number || '').trim();
+    if (code) {
+      existingMap.set(code, {
+        trackInfoId: String(item.FTrackInfoId || ''),
+        remark: item.FRemark,
+        isArchived: false,
+      });
+    }
+  }
+  for (const item of archivedItems) {
+    const code = String(item.FTrackNo || item.trackNo || item.number || '').trim();
+    if (code && !existingMap.has(code)) {
+      existingMap.set(code, {
+        trackInfoId: String(item.FTrackInfoId || ''),
+        remark: item.FRemark,
+        isArchived: true,
+      });
+    }
+  }
+
+  // 2. Iterate each package from SQLite
+  for (const pkg of packagesToImport) {
+    const num = pkg.trackingNumber.trim();
+    if (!num) {
+      result.skipped++;
+      continue;
+    }
+
+    let trackInfoId = existingMap.get(num)?.trackInfoId;
+    let isArchived = existingMap.get(num)?.isArchived ?? false;
+    let existingRemark = existingMap.get(num)?.remark;
+
+    // Register if missing in 17TRACK
+    if (!trackInfoId) {
+      try {
+        const addRes = await call17TrackBuyerOrderApi('AddTrackNo', { TrackNos: [num] }, cookies);
+        if (addRes.Code === 0 || addRes.Code === -11010101) {
+          result.registered++;
+          markPackageRegistered(num);
+          console.log(`[17TRACK IMPORT] Registered ${num} (${pkg.merchant || 'Unknown'})`);
+
+          const addedItem = addRes.Json?.Items?.[0];
+          if (addedItem?.FTrackInfoId) {
+            trackInfoId = String(addedItem.FTrackInfoId);
+          }
+        } else {
+          result.errors.push(`Failed to register ${num}: ${addRes.Message || 'code ' + addRes.Code}`);
+        }
+      } catch (err) {
+        result.errors.push(`Add ${num} error: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    } else {
+      markPackageRegistered(num);
+    }
+
+    // If trackInfoId is still missing (e.g. duplicate or newly added without Items), re-query active list
+    if (!trackInfoId) {
+      try {
+        const queryRes = await call17TrackBuyerOrderApi(
+          'GetTrackInfoList',
+          { IsArchived: false, Page: 1, PerPage: 50 },
+          cookies
+        );
+        const latestItems: any[] = typeof queryRes.Json === 'string' ? JSON.parse(queryRes.Json) : queryRes.Json ?? [];
+        const match = latestItems.find((it) => String(it.FTrackNo || it.trackNo || '').trim() === num);
+        if (match) {
+          trackInfoId = String(match.FTrackInfoId || '');
+          existingRemark = match.FRemark;
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    // Set or update remark
+    const targetRemark = format17TrackRemark(pkg);
+    if (trackInfoId && targetRemark && existingRemark !== targetRemark) {
+      try {
+        const remarkOk = await set17TrackRemark(trackInfoId, targetRemark, cookies);
+        if (remarkOk) {
+          result.remarksUpdated++;
+          console.log(`[17TRACK IMPORT] Set remark on ${num}: "${targetRemark}"`);
+        }
+      } catch (err) {
+        result.errors.push(`Remark ${num} error: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+
+    // Auto-archive delivered packages if active
+    if (trackInfoId && pkg.status === 'delivered' && !isArchived) {
+      try {
+        await call17TrackBuyerOrderApi('SetTrackArchived', { TrackInfoIds: [trackInfoId] }, cookies);
+        result.archived++;
+        console.log(`[17TRACK IMPORT] Archived delivered package ${num}`);
+      } catch (err) {
+        result.errors.push(`Archive ${num} error: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+  }
+
+  return result;
+}
+
 export async function sync17TrackBuyer(
   trackingNumbers: string[],
   email: string,
@@ -189,11 +377,16 @@ export async function sync17TrackBuyer(
   for (const num of trackingNumbers) {
     if (!existingMap.has(num)) {
       try {
-        await call17TrackBuyerOrderApi('AddTrackNo', { TrackNo: num }, cookies);
-        console.log(`[17TRACK] Added package ${num} to tracking list`);
+        const addRes = await call17TrackBuyerOrderApi('AddTrackNo', { TrackNos: [num] }, cookies);
+        if (addRes.Code === 0 || addRes.Code === -11010101) {
+          markPackageRegistered(num);
+          console.log(`[17TRACK] Added package ${num} to tracking list`);
+        }
       } catch (err) {
         console.warn(`[17TRACK] Could not add ${num}:`, err instanceof Error ? err.message : String(err));
       }
+    } else {
+      markPackageRegistered(num);
     }
   }
 
@@ -252,9 +445,9 @@ export async function sync17TrackBuyer(
     updates.push(update);
 
     // 4. Auto-archive delivered packages to keep slots under 40
-    if (status === 'delivered') {
+    if (status === 'delivered' && item.FTrackInfoId) {
       try {
-        await call17TrackBuyerOrderApi('SetTrackArchived', { TrackNo: code, IsArchived: true }, cookies);
+        await call17TrackBuyerOrderApi('SetTrackArchived', { TrackInfoIds: [String(item.FTrackInfoId)] }, cookies);
       } catch {
         // Non-critical
       }

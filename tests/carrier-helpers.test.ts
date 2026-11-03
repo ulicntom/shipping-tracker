@@ -97,11 +97,20 @@ test('updatePackageFromCarrier prevents status downgrade', () => {
       isShipping: true,
       trackingNumber: '1Z8888888888888888',
       carrier: 'UPS',
-      status: 'delivered',
+      status: 'shipped',
     },
   });
 
-  assert.strictEqual(initial.statusRank, 4);
+  // Carrier reports delivered
+  updatePackageFromCarrier({
+    trackingNumber: '1Z8888888888888888',
+    status: 'delivered',
+    lastEventText: 'Delivered',
+  });
+
+  const deliveredPkg = getPackageById(initial.id!);
+  assert.strictEqual(deliveredPkg!.status, 'delivered');
+  assert.strictEqual(deliveredPkg!.statusRank, 4);
 
   // Attempt to update with an earlier status like 'shipped' (rank 2)
   const updated = updatePackageFromCarrier({

@@ -52,7 +52,8 @@ test('extractWithRegex identifies USPS tracking number and delivery status', () 
   assert.strictEqual(extracted.trackingNumber, '9400111899562549887712');
   assert.strictEqual(extracted.carrier, 'USPS');
   assert.strictEqual(extracted.merchant, 'Best Buy');
-  assert.strictEqual(extracted.status, 'delivered');
+  assert.strictEqual(extracted.status, 'shipped', 'Status is shipped; 17TRACK is the source of live delivery status');
+  assert.strictEqual(extracted.lastEventText, 'Oznámení: doručeno');
 });
 
 test('extractWithRegex extracts Amazon Order ID and TBA tracking', () => {
@@ -69,7 +70,8 @@ test('extractWithRegex extracts Amazon Order ID and TBA tracking', () => {
   assert.strictEqual(extracted.trackingNumber, 'TBA123456789012');
   assert.strictEqual(extracted.carrier, 'Amazon Logistics');
   assert.strictEqual(extracted.orderId, '114-1234567-7654321');
-  assert.strictEqual(extracted.status, 'out_for_delivery');
+  assert.strictEqual(extracted.status, 'shipped');
+  assert.strictEqual(extracted.lastEventText, 'Doručuje se');
 });
 
 test('extractWithGemini calls API with structured schema and parses response', async () => {
@@ -159,7 +161,8 @@ test('extractWithRegex identifies European and Czech carriers', () => {
   assert.strictEqual(packetaRes.trackingNumber, 'Z1234567890');
   assert.strictEqual(packetaRes.carrier, 'Packeta');
   assert.strictEqual(packetaRes.merchant, 'Alza');
-  assert.strictEqual(packetaRes.status, 'out_for_delivery');
+  assert.strictEqual(packetaRes.status, 'shipped');
+  assert.strictEqual(packetaRes.lastEventText, 'Doručuje se');
 
   // PPL
   const pplEmail: ParsedEmail = {
@@ -173,7 +176,8 @@ test('extractWithRegex identifies European and Czech carriers', () => {
   const pplRes = extractWithRegex(pplEmail);
   assert.strictEqual(pplRes.trackingNumber, '41234567890');
   assert.strictEqual(pplRes.carrier, 'PPL');
-  assert.strictEqual(pplRes.status, 'delivered');
+  assert.strictEqual(pplRes.status, 'shipped');
+  assert.strictEqual(pplRes.lastEventText, 'Oznámení: doručeno');
 
   // Ceska Posta / Balikovna
   const cpEmail: ParsedEmail = {
@@ -187,7 +191,8 @@ test('extractWithRegex identifies European and Czech carriers', () => {
   const cpRes = extractWithRegex(cpEmail);
   assert.strictEqual(cpRes.trackingNumber, 'DR1234567890C');
   assert.strictEqual(cpRes.carrier, 'Balíkovna');
-  assert.strictEqual(cpRes.status, 'out_for_delivery');
+  assert.strictEqual(cpRes.status, 'shipped');
+  assert.strictEqual(cpRes.lastEventText, 'Připraveno k vyzvednutí v AlzaBoxu');
 });
 
 test('getCarrierTrackingUrl routes all tracking numbers to 17TRACK and returns null for empty', () => {

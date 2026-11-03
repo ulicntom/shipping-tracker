@@ -148,7 +148,7 @@ export async function extractBatchWithGemini(
           carrier: s.carrier?.trim() ? s.carrier.trim() : null,
           merchant: s.merchant?.trim() ? s.merchant.trim() : null,
           itemSummary: s.itemSummary?.trim() ? s.itemSummary.trim() : null,
-          status: (s.status as PackageStatus) || 'ordered',
+          status: t ? 'shipped' : 'ordered',
           latestLocation: s.latestLocation?.trim() ? s.latestLocation.trim() : null,
           lastEventText: s.lastEventText?.trim() ? s.lastEventText.trim() : null,
         };
@@ -284,7 +284,7 @@ ${email.cleanBody}`;
     carrier: parsed.carrier ? parsed.carrier.trim() : null,
     merchant: parsed.merchant ? parsed.merchant.trim() : null,
     itemSummary: parsed.itemSummary ? parsed.itemSummary.trim() : null,
-    status: parsed.status || 'ordered',
+    status: t ? 'shipped' : 'ordered',
     latestLocation: parsed.latestLocation ? parsed.latestLocation.trim() : null,
     lastEventText: parsed.lastEventText ? parsed.lastEventText.trim() : null,
   };
@@ -507,42 +507,6 @@ export function extractWithRegex(email: ParsedEmail): ExtractedShipment {
     merchant = courierOdMatch[1].trim();
   }
 
-  // 4. Status detection (with multilingual Czech support)
-  let status: PackageStatus = 'ordered';
-
-  if (
-    textLower.includes('delivered') ||
-    textLower.includes('has arrived') ||
-    textLower.includes('package was delivered') ||
-    textLower.includes('doručeno') ||
-    textLower.includes('doručena') ||
-    textLower.includes('vyzvednuto') ||
-    textLower.includes('byl vyzvednut') ||
-    textLower.includes('byla vyzvednuta')
-  ) {
-    status = 'delivered';
-  } else if (
-    textLower.includes('out for delivery') ||
-    textLower.includes('on its way to your door') ||
-    textLower.includes('doručujeme') ||
-    textLower.includes('k vyzvednutí') ||
-    textLower.includes('na cestě k vám')
-  ) {
-    status = 'out_for_delivery';
-  } else if (
-    textLower.includes('shipped') ||
-    textLower.includes('dispatched') ||
-    textLower.includes('in transit') ||
-    textLower.includes('odesláno') ||
-    textLower.includes('převzato do přepravy') ||
-    textLower.includes('v přepravě') ||
-    trackingNumber
-  ) {
-    status = 'shipped';
-  } else {
-    status = 'ordered';
-  }
-
   // 5. Item summary heuristic (prioritize explicit body item details over generic subjects)
   let itemSummary: string | null = null;
   const aliItemMatch = fullText.match(/Package details(?:\s*[\.\n\r]+)+([^\n\r]{4,100})/i);
@@ -611,21 +575,32 @@ export function extractWithRegex(email: ParsedEmail): ExtractedShipment {
     cleanTracking = null;
   }
 
+  // 4. Status detection: Emails NEVER determine delivery.
+  // 17TRACK is the single source of truth for live carrier status.
+  const status: PackageStatus = cleanTracking ? 'shipped' : 'ordered';
+
   let lastEventText: string | null = null;
+  const pinMatch = fullText.match(/(?:PIN|kód(?: pro)? vyzvednutí|heslo pro výdej)[:\s]+([0-9]{4,8})/i);
+  const pinSnippet = pinMatch ? ` (PIN: ${pinMatch[1]})` : '';
+
   if (textLower.includes('alzabox')) {
-    if (status === 'delivered') lastEventText = 'Doručeno do AlzaBoxu';
-    else if (status === 'out_for_delivery') lastEventText = 'Připraveno k vyzvednutí v AlzaBoxu';
-    else lastEventText = 'Odesláno do AlzaBoxu';
-  } else if (textLower.includes('vyzvednuto') || textLower.includes('byl vyzvednut')) {
-    lastEventText = 'Zásilka vyzvednuta';
-  } else if (textLower.includes('delivered') || textLower.includes('doručeno')) {
-    lastEventText = 'Delivered';
-  } else if (textLower.includes('out for delivery') || textLower.includes('doručujeme')) {
-    lastEventText = 'Out for delivery';
-  } else if (textLower.includes('k vyzvednutí') || textLower.includes('ready for pickup')) {
-    lastEventText = 'Ready for pickup';
-  } else if (textLower.includes('shipped') || textLower.includes('odesláno') || textLower.includes('dispatched')) {
-    lastEventText = 'Shipped / Dispatched';
+    if (textLower.includes('k vyzvednutí') || textLower.includes('připraven')) {
+      lastEventText = `Připraveno k vyzvednutí v AlzaBoxu${pinSnippet}`;
+    } else if (textLower.includes('doručeno')) {
+      lastEventText = `Doručeno do AlzaBoxu${pinSnippet}`;
+    } else {
+      lastEventText = `Odesláno do AlzaBoxu${pinSnippet}`;
+    }
+  } else if (textLower.includes('k vyzvednutí') || textLower.includes('ready for pickup') || textLower.includes('připraven')) {
+    lastEventText = `Připraveno k vyzvednutí${pinSnippet}`;
+  } else if (textLower.includes('vyzvednuto') || textLower.includes('byl vyzvednut') || textLower.includes('byla vyzvednuta')) {
+    lastEventText = 'Zásilka vyzvednuta z výdejního místa';
+  } else if (/doručen|delivered/i.test(textLower)) {
+    lastEventText = 'Oznámení: doručeno';
+  } else if (textLower.includes('out for delivery') || textLower.includes('doručujeme') || textLower.includes('na cestě k vám')) {
+    lastEventText = 'Doručuje se';
+  } else if (textLower.includes('shipped') || textLower.includes('odesláno') || textLower.includes('dispatched') || textLower.includes('v přepravě')) {
+    lastEventText = 'Odesláno / V přepravě';
   }
 
   return {

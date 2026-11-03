@@ -75,6 +75,8 @@ export interface PackageRecord {
   updatedAtIso: string;
   estimatedDeliveryIso?: string | null;
   trackerRegistered?: number;
+  isMisc?: number | boolean;
+  is_misc?: number;
   lastEventText?: string | null;
   lastEventTimeIso?: string | null;
   eventsJson?: string | null;

@@ -1,6 +1,6 @@
 import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert';
-import { initDb, closeDb, reconcilePackage, getAllPackages, format17TrackRemark } from '../src/db.ts';
+import { initDb, closeDb, reconcilePackage, getAllPackages, format17TrackRemark, getDb } from '../src/db.ts';
 import {
   rsaEncryptPassword,
   login17TrackBuyer,
@@ -212,7 +212,7 @@ test('importDbPackagesTo17Track registers, tags remarks, archives delivered, and
     },
   });
 
-  reconcilePackage({
+  const pkg2 = reconcilePackage({
     threadId: 'th-import-2',
     messageId: 'msg-import-2',
     receivedAtIso: '2026-10-21T10:00:00.000Z',
@@ -221,9 +221,10 @@ test('importDbPackagesTo17Track registers, tags remarks, archives delivered, and
       trackingNumber: 'TRACK_DELIVERED_2',
       merchant: 'Uniqlo',
       itemSummary: 'Socks & Chinos',
-      status: 'delivered',
+      status: 'shipped',
     },
   });
+  getDb().prepare("UPDATE packages SET status = 'delivered', status_rank = 4 WHERE id = ?").run(pkg2.id!);
 
   const apiCalls: Array<{ method: string; param: any }> = [];
 

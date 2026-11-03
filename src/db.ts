@@ -56,6 +56,7 @@ export function initDb(dbPath: string = process.env.TRACKER_DB_PATH || 'tracker.
       updated_at_iso TEXT NOT NULL DEFAULT '',
       estimated_delivery_iso TEXT,
       tracker_registered INTEGER NOT NULL DEFAULT 0,
+      is_misc INTEGER NOT NULL DEFAULT 0,
       last_event_text TEXT,
       last_event_time_iso TEXT,
       events_json TEXT
@@ -82,6 +83,7 @@ export function initDb(dbPath: string = process.env.TRACKER_DB_PATH || 'tracker.
     if (!pkgColNames.has('updated_at_iso')) currentDb.exec("ALTER TABLE packages ADD COLUMN updated_at_iso TEXT DEFAULT '';");
     if (!pkgColNames.has('estimated_delivery_iso')) currentDb.exec("ALTER TABLE packages ADD COLUMN estimated_delivery_iso TEXT;");
     if (!pkgColNames.has('tracker_registered')) currentDb.exec("ALTER TABLE packages ADD COLUMN tracker_registered INTEGER NOT NULL DEFAULT 0;");
+    if (!pkgColNames.has('is_misc')) currentDb.exec("ALTER TABLE packages ADD COLUMN is_misc INTEGER NOT NULL DEFAULT 0;");
     if (!pkgColNames.has('last_event_text')) currentDb.exec("ALTER TABLE packages ADD COLUMN last_event_text TEXT;");
     if (!pkgColNames.has('last_event_time_iso')) currentDb.exec("ALTER TABLE packages ADD COLUMN last_event_time_iso TEXT;");
     if (!pkgColNames.has('events_json')) currentDb.exec("ALTER TABLE packages ADD COLUMN events_json TEXT;");
@@ -202,6 +204,7 @@ interface RawPackageRow {
   updated_at_iso: string;
   estimated_delivery_iso?: string | null;
   tracker_registered?: number;
+  is_misc?: number;
   last_event_text?: string | null;
   last_event_time_iso?: string | null;
   events_json?: string | null;
@@ -403,6 +406,8 @@ function mapRowToPackage(row: RawPackageRow): PackageRecord {
     updatedAtIso: row.updated_at_iso,
     estimatedDeliveryIso: row.estimated_delivery_iso ?? null,
     trackerRegistered: row.tracker_registered ?? 0,
+    isMisc: Boolean(row.is_misc),
+    is_misc: row.is_misc ?? 0,
     lastEventText: row.last_event_text ?? null,
     lastEventTimeIso: row.last_event_time_iso ?? null,
     eventsJson: row.events_json ?? null,
@@ -413,13 +418,22 @@ function mapRowToPackage(row: RawPackageRow): PackageRecord {
 }
 
 /**
- * Reconciles an extracted shipment against existing packages using a multi-index lookup hierarchy:
- * 1. By tracking_number (primary or alt_tracking_numbers)
- * 2. By merchant + order_id
- * 3. By thread_id
+ * Reconciles an incoming extracted shipment against the database.
  *
- * If an update connects two previously separate records (e.g. order confirmation & courier handover),
- * it safely merges them into a single coherent package without status regression.
+ * Rules:
+ * 1. Emails NEVER dictate status=delivered. 17TRACK is the source of live status.
+ * 2. If valid tracking number is present:
+ *    - Check for existing package with this tracking number.
+ *      - If found: enrich metadata (order_id, merchant, items), preserve status and tracking code.
+ *    - If not found:
+ *      - Check if there is an existing Misc order (is_misc=1) for the same merchant + order_id.
+ *      - If found: UPGRADE that Misc order into a tracked shipment! (set tracking_number, is_misc=0, status='shipped').
+ *      - If not found: insert as a new tracked package (is_misc=0, status='shipped').
+ * 3. If NO valid tracking number is present (order confirmation / pickup reference):
+ *    - Check if existing Misc order exists for the same merchant + order_id.
+ *      - If found: update the description/note (last_event_text) and timestamp from the email.
+ *        NEVER change its status! (Status remains strictly manual for Misc items).
+ *      - If not found: insert as a new Misc order (is_misc=1, status='ordered', last_event_text=email snippet).
  */
 export function reconcilePackage(input: ReconcileInput): PackageRecord {
   const db = getDb();
@@ -432,13 +446,10 @@ export function reconcilePackage(input: ReconcileInput): PackageRecord {
     ? shipment.orderId!.trim()
     : null;
 
-  let matchByTracking: RawPackageRow | undefined;
-  let matchByOrder: RawPackageRow | undefined;
-  let matchByThread: RawPackageRow | undefined;
-
-  // 1. Try finding by tracking number (primary or in alt_tracking_numbers)
+  // SCENARIO 1: Shipment has a valid carrier tracking number
   if (validTracking) {
-    matchByTracking = db
+    // 1a. Look up existing package by tracking number (primary or in alt_tracking_numbers)
+    const existing = db
       .prepare(`
         SELECT * FROM packages 
         WHERE tracking_number = ? 
@@ -448,328 +459,257 @@ export function reconcilePackage(input: ReconcileInput): PackageRecord {
            ))
         LIMIT 1
       `)
-      .get(validTracking, validTracking, validTracking) as RawPackageRow | undefined;
-  }
+      .get(validTracking, validTracking, validTracking) as unknown as RawPackageRow | undefined;
 
-  // 2. Try finding by merchant + order_id (case-insensitive)
-  if (validOrderId) {
-    const candidates = db
-      .prepare(`SELECT * FROM packages WHERE LOWER(order_id) = LOWER(?)`)
-      .all(validOrderId) as unknown as RawPackageRow[];
+    if (existing) {
+      // If this tracking email also has an order ID, check if there is an untracked Misc order that matches
+      let updatedItemSummary = existing.item_summary;
+      let updatedOrderedAt = existing.ordered_at_iso;
+      if (validOrderId && shipment.merchant) {
+        const miscCandidates = db
+          .prepare(`
+            SELECT * FROM packages 
+            WHERE id != ? 
+              AND (is_misc = 1 OR tracking_number IS NULL OR tracking_number = '')
+              AND LOWER(order_id) = LOWER(?)
+          `)
+          .all(existing.id, validOrderId) as unknown as RawPackageRow[];
 
-    matchByOrder = candidates.find((c) => isMerchantCompatible(c.merchant, shipment.merchant));
-
-    // Prefix match fallback if an older record had a truncated order ID (length >= 15)
-    if (!matchByOrder && validOrderId.length >= 15) {
-      const prefixCandidates = db
-        .prepare(`
-          SELECT * FROM packages 
-          WHERE order_id IS NOT NULL 
-            AND (order_id LIKE ? || '%' OR ? LIKE order_id || '%')
-            AND LENGTH(order_id) >= 15
-        `)
-        .all(validOrderId, validOrderId) as unknown as RawPackageRow[];
-      matchByOrder = prefixCandidates.find((c) => isMerchantCompatible(c.merchant, shipment.merchant));
-    }
-  }
-
-  // 3. Try finding by thread_id
-  if (threadId && threadId.trim().length > 0) {
-    const threadCandidates = db
-      .prepare('SELECT * FROM packages WHERE thread_id = ?')
-      .all(threadId.trim()) as unknown as RawPackageRow[];
-    for (const cand of threadCandidates) {
-      if (!isMerchantCompatible(cand.merchant, shipment.merchant)) continue;
-      const candOrderId = cand.order_id?.trim().toLowerCase();
-      const inOrderId = validOrderId?.toLowerCase();
-      if (candOrderId && inOrderId && candOrderId !== inOrderId) continue;
-      const candTrack = isValidTrackingNumber(cand.tracking_number) ? cand.tracking_number!.trim().toUpperCase() : null;
-      const inTrack = validTracking ? validTracking.toUpperCase() : null;
-      if (candTrack && inTrack && candTrack !== inTrack) {
-        const candAlts = parseAltTracking(cand.alt_tracking_numbers).map((t) => t.toUpperCase());
-        if (!candAlts.includes(inTrack)) continue;
-      }
-      matchByThread = cand;
-      break;
-    }
-  }
-
-  const incomingRank = STATUS_RANKS[shipment.status] ?? 1;
-
-  // CASE A: Dual Match across different records -> MERGE THEM IF COMPATIBLE!
-  if (matchByTracking && matchByOrder && matchByTracking.id !== matchByOrder.id) {
-    const target = matchByTracking;
-    const duplicate = matchByOrder;
-
-    const merchantsCompatible =
-      isMerchantCompatible(target.merchant, duplicate.merchant) &&
-      isMerchantCompatible(target.merchant, shipment.merchant) &&
-      isMerchantCompatible(duplicate.merchant, shipment.merchant);
-
-    const ordersCompatible =
-      !target.order_id ||
-      !duplicate.order_id ||
-      target.order_id.toLowerCase() === duplicate.order_id.toLowerCase() ||
-      (Math.min(target.order_id.length, duplicate.order_id.length) >= 15 &&
-        (target.order_id.toLowerCase().startsWith(duplicate.order_id.toLowerCase()) ||
-          duplicate.order_id.toLowerCase().startsWith(target.order_id.toLowerCase())));
-
-    const targetTrack = isValidTrackingNumber(target.tracking_number) ? target.tracking_number!.trim().toUpperCase() : null;
-    const dupTrack = isValidTrackingNumber(duplicate.tracking_number) ? duplicate.tracking_number!.trim().toUpperCase() : null;
-    const trackingCompatible =
-      !targetTrack ||
-      !dupTrack ||
-      targetTrack === dupTrack ||
-      parseAltTracking(target.alt_tracking_numbers).map((t) => t.toUpperCase()).includes(dupTrack) ||
-      parseAltTracking(duplicate.alt_tracking_numbers).map((t) => t.toUpperCase()).includes(targetTrack);
-
-    if (merchantsCompatible && ordersCompatible && trackingCompatible) {
-      // Safe to merge
-      const allTracks = new Set<string>([
-        ...parseAltTracking(target.alt_tracking_numbers),
-        ...parseAltTracking(duplicate.alt_tracking_numbers),
-      ]);
-      if (isValidTrackingNumber(target.tracking_number)) allTracks.add(target.tracking_number!.trim());
-      if (isValidTrackingNumber(duplicate.tracking_number)) allTracks.add(duplicate.tracking_number!.trim());
-      if (validTracking) allTracks.add(validTracking);
-
-      const trackCandidates = [
-        validTracking,
-        target.tracking_number,
-        duplicate.tracking_number,
-      ].filter((t): t is string => isValidTrackingNumber(t));
-      const primaryTracking = trackCandidates[0] || Array.from(allTracks)[0] || null;
-      if (primaryTracking) allTracks.delete(primaryTracking);
-      const altTrackingJson = formatAltTracking(Array.from(allTracks));
-
-      // Combine metadata
-      let orderId = validOrderId || target.order_id || duplicate.order_id;
-      if (!isValidOrderId(orderId)) orderId = null;
-
-      const carrier = shipment.carrier?.trim() || target.carrier || duplicate.carrier;
-
-      // Prefer clean retailer merchant over courier name
-      const couriers = [
-        'česká pošta',
-        'ceska posta',
-        'czech post',
-        'balíkovna',
-        'balikovna',
-        'dhl',
-        'gls',
-        'ppl',
-        'dpd',
-        'ups',
-        'usps',
-        'fedex',
-        'yunexpress',
-        'cainiao',
-        'postnl',
-        'carrier',
-        'postal',
-      ];
-      let merchant = target.merchant || duplicate.merchant || shipment.merchant?.trim();
-      if (merchant && couriers.some((c) => merchant!.toLowerCase().includes(c))) {
-        const otherMerchant = duplicate.merchant || shipment.merchant?.trim() || target.merchant;
-        if (otherMerchant && !couriers.some((c) => otherMerchant.toLowerCase().includes(c))) {
-          merchant = otherMerchant;
+        const matchingMisc = miscCandidates.find((c) => isMerchantCompatible(c.merchant, shipment.merchant));
+        if (matchingMisc) {
+          // Merge untracked Misc order into this tracked package and delete the Misc row
+          if (!updatedItemSummary || (matchingMisc.item_summary && matchingMisc.item_summary.length > updatedItemSummary.length)) {
+            updatedItemSummary = matchingMisc.item_summary;
+          }
+          if (!updatedOrderedAt && matchingMisc.ordered_at_iso) {
+            updatedOrderedAt = matchingMisc.ordered_at_iso;
+          }
+          db.prepare('DELETE FROM packages WHERE id = ?').run(matchingMisc.id);
         }
       }
 
-      // Longest item summary
-      const summaries = [target.item_summary, duplicate.item_summary, shipment.itemSummary?.trim()].filter(Boolean) as string[];
-      summaries.sort((a, b) => b.length - a.length);
-      const itemSummary = summaries[0] || null;
+      const updatedOrderId = existing.order_id || validOrderId;
+      const updatedMerchant = existing.merchant || shipment.merchant?.trim();
+      if (shipment.itemSummary && shipment.itemSummary.length > (updatedItemSummary?.length || 0)) {
+        updatedItemSummary = shipment.itemSummary;
+      }
+      const updatedCarrier = existing.carrier || shipment.carrier?.trim();
 
-      const maxRank = Math.max(target.status_rank, duplicate.status_rank, incomingRank);
-      const finalStatus =
-        maxRank === target.status_rank
-          ? target.status
-          : maxRank === duplicate.status_rank
-            ? duplicate.status
-            : shipment.status;
-
-      const location = shipment.latestLocation?.trim() || target.latest_location || duplicate.latest_location;
-      const lastEvent = shipment.lastEventText?.trim() || target.last_event_text || duplicate.last_event_text;
-      const orderedAtIso = target.ordered_at_iso || duplicate.ordered_at_iso || (shipment.status === 'ordered' ? receivedAtIso : null);
-
-      // Delete duplicate record
-      db.prepare('DELETE FROM packages WHERE id = ?').run(duplicate.id);
-
-      // Update target record
       db.prepare(`
         UPDATE packages SET
           last_gmail_message_id = ?,
           order_id = ?,
-          tracking_number = ?,
-          alt_tracking_numbers = ?,
-          carrier = ?,
           merchant = ?,
+          carrier = ?,
           item_summary = ?,
-          status = ?,
-          status_rank = ?,
-          latest_location = ?,
-          last_event_text = ?,
           ordered_at_iso = ?,
           updated_at_iso = ?
         WHERE id = ?
       `).run(
         messageId,
-        orderId || null,
-        primaryTracking || null,
-        altTrackingJson || null,
-        carrier || null,
-        merchant || null,
-        itemSummary || null,
-        finalStatus,
-        maxRank,
-        location || null,
-        lastEvent || null,
-        orderedAtIso || null,
+        updatedOrderId || null,
+        updatedMerchant || null,
+        updatedCarrier || null,
+        updatedItemSummary || null,
+        updatedOrderedAt || null,
         receivedAtIso,
-        target.id
+        existing.id
       );
 
-      const updatedRow = db.prepare('SELECT * FROM packages WHERE id = ?').get(target.id) as unknown as RawPackageRow;
-      return mapRowToPackage(updatedRow);
+      const row = db.prepare('SELECT * FROM packages WHERE id = ?').get(existing.id) as unknown as RawPackageRow;
+      return mapRowToPackage(row);
     }
-  }
 
-  // CASE B: Single Match (by tracking, order, or thread)
-  const existing =
-    (matchByTracking && isMerchantCompatible(matchByTracking.merchant, shipment.merchant) ? matchByTracking : undefined) ||
-    (matchByOrder && isMerchantCompatible(matchByOrder.merchant, shipment.merchant) ? matchByOrder : undefined) ||
-    matchByTracking ||
-    matchByOrder ||
-    matchByThread;
+    // 1b. Check if an existing package matches by order_id or thread_id
+    let matchingCandidate: RawPackageRow | undefined;
+    if (validOrderId && shipment.merchant) {
+      const candidates = db
+        .prepare(`SELECT * FROM packages WHERE LOWER(order_id) = LOWER(?)`)
+        .all(validOrderId) as unknown as RawPackageRow[];
+      matchingCandidate = candidates.find((c) => isMerchantCompatible(c.merchant, shipment.merchant));
+    }
 
-  if (existing) {
-    // Check for carrier handover (tracking number assignment or change)
-    let updatedTracking = isValidTrackingNumber(existing.tracking_number) ? existing.tracking_number : null;
-    const altTracks = new Set<string>(parseAltTracking(existing.alt_tracking_numbers));
+    if (!matchingCandidate && threadId && threadId.trim().length > 0) {
+      const threadCandidates = db
+        .prepare('SELECT * FROM packages WHERE thread_id = ?')
+        .all(threadId.trim()) as unknown as RawPackageRow[];
+      matchingCandidate = threadCandidates.find((c) => {
+        if (!isMerchantCompatible(c.merchant, shipment.merchant)) return false;
+        if (validOrderId && c.order_id && c.order_id.toLowerCase() !== validOrderId.toLowerCase()) return false;
+        return true;
+      });
+    }
 
-    if (validTracking) {
-      if (updatedTracking && updatedTracking !== validTracking) {
-        altTracks.add(updatedTracking);
-        updatedTracking = validTracking;
-      } else if (!updatedTracking) {
-        updatedTracking = validTracking;
+    if (matchingCandidate) {
+      const hasExistingTracking = isValidTrackingNumber(matchingCandidate.tracking_number);
+
+      if (!hasExistingTracking || matchingCandidate.is_misc === 1) {
+        // Upgrade untracked Misc order to tracked
+        const updatedMerchant = matchingCandidate.merchant || shipment.merchant?.trim();
+        const updatedCarrier = shipment.carrier?.trim() || matchingCandidate.carrier;
+        const updatedItemSummary = matchingCandidate.item_summary || shipment.itemSummary?.trim();
+
+        db.prepare(`
+          UPDATE packages SET
+            tracking_number = ?,
+            is_misc = 0,
+            status = 'shipped',
+            status_rank = 2,
+            last_gmail_message_id = ?,
+            merchant = ?,
+            carrier = ?,
+            item_summary = ?,
+            tracker_registered = 0,
+            updated_at_iso = ?
+          WHERE id = ?
+        `).run(
+          validTracking,
+          messageId,
+          updatedMerchant || null,
+          updatedCarrier || null,
+          updatedItemSummary || null,
+          receivedAtIso,
+          matchingCandidate.id
+        );
+
+        const row = db.prepare('SELECT * FROM packages WHERE id = ?').get(matchingCandidate.id) as unknown as RawPackageRow;
+        return mapRowToPackage(row);
+      } else if (matchingCandidate.tracking_number !== validTracking) {
+        // Carrier Handover for same order/thread! (e.g. Cainiao AP... -> Česká pošta DR...)
+        const altTracks = new Set<string>(parseAltTracking(matchingCandidate.alt_tracking_numbers));
+        altTracks.add(matchingCandidate.tracking_number!);
+        const altTrackingJson = formatAltTracking(Array.from(altTracks));
+
+        const updatedCarrier = shipment.carrier?.trim() || matchingCandidate.carrier;
+        const updatedMerchant = matchingCandidate.merchant || shipment.merchant?.trim();
+        const updatedItemSummary = matchingCandidate.item_summary || shipment.itemSummary?.trim();
+
+        db.prepare(`
+          UPDATE packages SET
+            tracking_number = ?,
+            alt_tracking_numbers = ?,
+            last_gmail_message_id = ?,
+            carrier = ?,
+            merchant = ?,
+            item_summary = ?,
+            tracker_registered = 0,
+            updated_at_iso = ?
+          WHERE id = ?
+        `).run(
+          validTracking,
+          altTrackingJson,
+          messageId,
+          updatedCarrier || null,
+          updatedMerchant || null,
+          updatedItemSummary || null,
+          receivedAtIso,
+          matchingCandidate.id
+        );
+
+        const row = db.prepare('SELECT * FROM packages WHERE id = ?').get(matchingCandidate.id) as unknown as RawPackageRow;
+        return mapRowToPackage(row);
       }
     }
-    const altTrackingJson = formatAltTracking(Array.from(altTracks));
 
-    let updatedOrderId = validOrderId || existing.order_id;
-    if (!isValidOrderId(updatedOrderId)) updatedOrderId = null;
-
-    const updatedCarrier = shipment.carrier && shipment.carrier.trim().length > 0
-      ? shipment.carrier.trim()
-      : existing.carrier;
-
-    const updatedMerchant = shipment.merchant && shipment.merchant.trim().length > 0
-      ? shipment.merchant.trim()
-      : existing.merchant;
-
-    const updatedItemSummary = shipment.itemSummary && shipment.itemSummary.trim().length > 0
-      ? shipment.itemSummary.trim()
-      : existing.item_summary;
-
-    const updatedLocation = shipment.latestLocation && shipment.latestLocation.trim().length > 0
-      ? shipment.latestLocation.trim()
-      : existing.latest_location;
-
-    // Only update status if incoming rank is greater or equal (prevent regression)
-    const newStatus = incomingRank >= existing.status_rank ? shipment.status : existing.status;
-    const newStatusRank = incomingRank >= existing.status_rank ? incomingRank : existing.status_rank;
-
-    const orderedAtIso = existing.ordered_at_iso || (shipment.status === 'ordered' ? receivedAtIso : null);
-
-    db.prepare(`
-      UPDATE packages SET
-        last_gmail_message_id = ?,
-        order_id = ?,
-        tracking_number = ?,
-        alt_tracking_numbers = ?,
-        carrier = ?,
-        merchant = ?,
-        item_summary = ?,
-        status = ?,
-        status_rank = ?,
-        latest_location = ?,
-        last_event_text = COALESCE(NULLIF(?, ''), last_event_text),
-        ordered_at_iso = ?,
-        updated_at_iso = ?
-      WHERE id = ?
+    // 1c. Create new tracked package
+    const res = db.prepare(`
+      INSERT INTO packages (
+        thread_id, last_gmail_message_id, order_id, tracking_number,
+        carrier, merchant, item_summary, status, status_rank,
+        is_misc, tracker_registered, updated_at_iso
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'shipped', 2, 0, 0, ?)
     `).run(
+      threadId || '',
       messageId,
-      updatedOrderId || null,
-      updatedTracking || null,
-      altTrackingJson || null,
-      updatedCarrier || null,
-      updatedMerchant || null,
-      updatedItemSummary || null,
-      newStatus,
-      newStatusRank,
-      updatedLocation || null,
-      shipment.lastEventText ?? '',
-      orderedAtIso || null,
-      receivedAtIso,
-      existing.id
+      validOrderId || null,
+      validTracking,
+      shipment.carrier?.trim() || null,
+      shipment.merchant?.trim() || null,
+      shipment.itemSummary?.trim() || null,
+      receivedAtIso
     );
 
-    const updatedRow = db.prepare('SELECT * FROM packages WHERE id = ?').get(existing.id) as unknown as RawPackageRow;
-    return mapRowToPackage(updatedRow);
+    const row = db.prepare('SELECT * FROM packages WHERE rowid = ?').get(Number(res.lastInsertRowid)) as unknown as RawPackageRow;
+    return mapRowToPackage(row);
   }
 
-  // CASE C: Insert brand new package
-  // Guard against phantom packages with no valid tracking number, no valid order ID, and no merchant
-  if (!validTracking && !validOrderId && !shipment.merchant?.trim()) {
+  // SCENARIO 2: No valid tracking number (Order confirmation / pickup code / update notice)
+  if (!validOrderId && !shipment.merchant?.trim()) {
     return {
       threadId,
       lastGmailMessageId: messageId,
       status: 'ordered',
       statusRank: 1,
+      isMisc: true,
       updatedAtIso: receivedAtIso,
     };
   }
 
-  const orderedAtIso = shipment.status === 'ordered' ? receivedAtIso : null;
+  let existingCandidate: RawPackageRow | undefined;
+  if (validOrderId && shipment.merchant) {
+    const candidates = db
+      .prepare(`SELECT * FROM packages WHERE LOWER(order_id) = LOWER(?)`)
+      .all(validOrderId) as unknown as RawPackageRow[];
+    existingCandidate = candidates.find((c) => isMerchantCompatible(c.merchant, shipment.merchant));
+  }
 
-  db.prepare(`
+  if (!existingCandidate && threadId && threadId.trim().length > 0) {
+    const threadCandidates = db
+      .prepare('SELECT * FROM packages WHERE thread_id = ?')
+      .all(threadId.trim()) as unknown as RawPackageRow[];
+    existingCandidate = threadCandidates.find((c) => isMerchantCompatible(c.merchant, shipment.merchant));
+  }
+
+  if (existingCandidate) {
+    // If existing package is Misc, update description note, NEVER change status!
+    // If existing package is Tracked, update event text / location, never overwrite tracking!
+    const newDescription = shipment.lastEventText?.trim() || shipment.itemSummary?.trim() || existingCandidate.last_event_text;
+    const updatedSummary = existingCandidate.item_summary || shipment.itemSummary?.trim();
+    const updatedLocation = shipment.latestLocation?.trim() || existingCandidate.latest_location;
+
+    db.prepare(`
+      UPDATE packages SET
+        last_gmail_message_id = ?,
+        last_event_text = ?,
+        item_summary = ?,
+        latest_location = ?,
+        updated_at_iso = ?
+      WHERE id = ?
+    `).run(
+      messageId,
+      newDescription || null,
+      updatedSummary || null,
+      updatedLocation || null,
+      receivedAtIso,
+      existingCandidate.id
+    );
+
+    const row = db.prepare('SELECT * FROM packages WHERE id = ?').get(existingCandidate.id) as unknown as RawPackageRow;
+    return mapRowToPackage(row);
+  }
+
+  // Create new Misc order
+  const descriptionNote = shipment.lastEventText?.trim() || null;
+  const res = db.prepare(`
     INSERT INTO packages (
-      thread_id,
-      last_gmail_message_id,
-      order_id,
-      tracking_number,
-      alt_tracking_numbers,
-      carrier,
-      merchant,
-      item_summary,
-      status,
-      status_rank,
-      latest_location,
-      last_event_text,
-      ordered_at_iso,
-      updated_at_iso
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      thread_id, last_gmail_message_id, order_id, tracking_number,
+      carrier, merchant, item_summary, status, status_rank,
+      last_event_text, is_misc, tracker_registered, updated_at_iso, ordered_at_iso
+    ) VALUES (?, ?, ?, NULL, ?, ?, ?, 'ordered', 1, ?, 1, 0, ?, ?)
   `).run(
-    threadId,
+    threadId || '',
     messageId,
     validOrderId || null,
-    validTracking || null,
-    null,
-    shipment.carrier || null,
-    shipment.merchant || null,
-    shipment.itemSummary || null,
-    shipment.status,
-    incomingRank,
-    shipment.latestLocation || null,
-    shipment.lastEventText || null,
-    orderedAtIso,
+    shipment.carrier?.trim() || null,
+    shipment.merchant?.trim() || null,
+    shipment.itemSummary?.trim() || null,
+    descriptionNote,
+    receivedAtIso,
     receivedAtIso
   );
 
-  const newRow = db.prepare('SELECT * FROM packages WHERE rowid = last_insert_rowid()').get() as unknown as RawPackageRow;
-  return mapRowToPackage(newRow);
+  const row = db.prepare('SELECT * FROM packages WHERE rowid = ?').get(Number(res.lastInsertRowid)) as unknown as RawPackageRow;
+  return mapRowToPackage(row);
 }
 
 function mergeTwoRows(target: RawPackageRow, dup: RawPackageRow): void {
@@ -1022,7 +962,8 @@ export function getUnregisteredPackages(): Array<{ id: number; tracking_number: 
   return db.prepare(`
     SELECT id, tracking_number, carrier
     FROM packages
-    WHERE tracking_number IS NOT NULL
+    WHERE (is_misc = 0 OR is_misc IS NULL)
+      AND tracking_number IS NOT NULL
       AND tracking_number != ''
       AND tracker_registered = 0
       AND status != 'delivered'
@@ -1076,13 +1017,15 @@ export function getTrackedPackagesForExport(includeDelivered = true): TrackedPac
     ? `
       SELECT id, tracking_number, carrier, merchant, item_summary, order_id, status, tracker_registered
       FROM packages
-      WHERE tracking_number IS NOT NULL AND tracking_number != ''
+      WHERE (is_misc = 0 OR is_misc IS NULL)
+        AND tracking_number IS NOT NULL AND tracking_number != ''
       ORDER BY id ASC
     `
     : `
       SELECT id, tracking_number, carrier, merchant, item_summary, order_id, status, tracker_registered
       FROM packages
-      WHERE tracking_number IS NOT NULL AND tracking_number != ''
+      WHERE (is_misc = 0 OR is_misc IS NULL)
+        AND tracking_number IS NOT NULL AND tracking_number != ''
         AND status != 'delivered'
       ORDER BY id ASC
     `;
@@ -1115,10 +1058,45 @@ export function getActiveTrackedPackages(): Array<{ id: number; tracking_number:
   return db.prepare(`
     SELECT id, tracking_number, carrier, status
     FROM packages
-    WHERE tracking_number IS NOT NULL
+    WHERE (is_misc = 0 OR is_misc IS NULL)
+      AND tracking_number IS NOT NULL
       AND tracking_number != ''
       AND status != 'delivered'
   `).all() as unknown as Array<{ id: number; tracking_number: string; carrier: string | null; status: PackageStatus }>;
+}
+
+export function setPackageMisc(id: number, isMisc: boolean): boolean {
+  const db = getDb();
+  const res = db.prepare(`
+    UPDATE packages SET
+      is_misc = ?,
+      updated_at_iso = ?
+    WHERE id = ?
+  `).run(isMisc ? 1 : 0, new Date().toISOString(), id);
+  return res.changes > 0;
+}
+
+export function setPackageTrackingNumber(id: number, trackingNumber: string): boolean {
+  const db = getDb();
+  if (!isValidTrackingNumber(trackingNumber)) return false;
+  const clean = trackingNumber.trim();
+  const res = db.prepare(`
+    UPDATE packages SET
+      tracking_number = ?,
+      is_misc = 0,
+      status = 'shipped',
+      status_rank = 2,
+      tracker_registered = 0,
+      updated_at_iso = ?
+    WHERE id = ?
+  `).run(clean, new Date().toISOString(), id);
+  return res.changes > 0;
+}
+
+export function deletePackage(id: number): boolean {
+  const db = getDb();
+  const res = db.prepare('DELETE FROM packages WHERE id = ?').run(id);
+  return res.changes > 0;
 }
 
 export function markPackageRegistered(trackingNumber: string): void {

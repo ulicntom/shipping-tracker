@@ -7,6 +7,7 @@ import {
   format17TrackRemark,
   markPackageRegistered,
   updatePackageFromCarrier,
+  setPackageMisc,
   getDb,
 } from './db.ts';
 
@@ -382,6 +383,12 @@ export async function sync17TrackBuyer(
         if (addRes.Code === 0 || addRes.Code === -11010101) {
           markPackageRegistered(num);
           console.log(`[17TRACK] Added package ${num} to tracking list`);
+        } else {
+          console.warn(`[17TRACK] 17TRACK could not track ${num} (code ${addRes.Code}): moving to Misc`);
+          const pkgRow = getDb().prepare('SELECT id FROM packages WHERE tracking_number = ?').get(num) as { id: number } | undefined;
+          if (pkgRow) {
+            setPackageMisc(pkgRow.id, true);
+          }
         }
       } catch (err) {
         console.warn(`[17TRACK] Could not add ${num}:`, err instanceof Error ? err.message : String(err));
@@ -636,8 +643,8 @@ export async function rehydrateFrom17Track(): Promise<{ rehydrated: number }> {
           INSERT INTO packages (
             tracking_number, carrier, merchant, item_summary, status,
             status_rank, latest_location, last_event_text, last_event_time_iso,
-            events_json, tracker_registered, updated_at_iso
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+            events_json, tracker_registered, is_misc, updated_at_iso
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?)
         `).run(
           trackNo,
           carrier,

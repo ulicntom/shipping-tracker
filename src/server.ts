@@ -6,6 +6,9 @@ import {
   reconcilePackage,
   deduplicateExistingPackages,
   setPackageStatus,
+  setPackageMisc,
+  setPackageTrackingNumber,
+  deletePackage,
   getTokens,
   saveTokens,
 } from './db.ts';
@@ -276,7 +279,8 @@ export function renderEventCell(pkg: PackageRecord): string {
 }
 
 function renderDashboardHtml(packages: PackageRecord[]): string {
-  const active = packages.filter((p) => p.status !== 'delivered');
+  const active = packages.filter((p) => p.status !== 'delivered' && !p.isMisc);
+  const misc = packages.filter((p) => p.status !== 'delivered' && Boolean(p.isMisc));
   const delivered = packages.filter((p) => p.status === 'delivered');
   const isGmailConnected = Boolean(getTokens() || process.env.GMAIL_REFRESH_TOKEN);
 
@@ -343,6 +347,63 @@ function renderDashboardHtml(packages: PackageRecord[]): string {
                   <td>${renderEventCell(pkg)}</td>
                   <td class="meta-text">${updatedDate}</td>
                   <td>${actionBtn}</td>
+                </tr>
+              `;
+            })
+            .join('')}
+        </tbody>
+      </table>
+    `;
+  };
+
+  const renderMiscTable = (items: PackageRecord[], emptyMsg: string) => {
+    if (items.length === 0) {
+      return `<p class="empty-msg">${emptyMsg}</p>`;
+    }
+
+    return `
+      <table>
+        <thead>
+          <tr>
+            <th style="width: 120px;">Status</th>
+            <th>Merchant</th>
+            <th>Items</th>
+            <th>Description / Email Update</th>
+            <th>Reference / Order ID</th>
+            <th style="width: 130px;">Updated</th>
+            <th style="width: 140px;">Actions</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${items
+            .map((pkg) => {
+              const updatedDate = pkg.updatedAtIso
+                ? new Date(pkg.updatedAtIso).toLocaleString('en-US', {
+                    month: 'short',
+                    day: 'numeric',
+                    hour: '2-digit',
+                    minute: '2-digit',
+                  })
+                : '—';
+
+              const desc = pkg.lastEventText || pkg.itemSummary || '—';
+              const refId = pkg.orderId || pkg.trackingNumber || 'Manual';
+
+              return `
+                <tr>
+                  <td>${formatStatus(pkg.status)}</td>
+                  <td><strong>${escapeHtml(pkg.merchant || 'Unknown')}</strong></td>
+                  <td>${escapeHtml(pkg.itemSummary || 'Order')}</td>
+                  <td><div class="event-headline" style="color: #1d4ed8; font-weight: 500;">${escapeHtml(desc)}</div></td>
+                  <td><code class="ref-only">#${escapeHtml(refId)}</code></td>
+                  <td class="meta-text">${updatedDate}</td>
+                  <td>
+                    <div style="display: flex; gap: 4px; flex-wrap: nowrap;">
+                      <button class="action-btn" data-id="${pkg.id}" data-name="${escapeHtml(pkg.merchant || 'Order')}" onclick="markDelivered(this)">Delivered</button>
+                      <button class="action-btn btn-sec" data-id="${pkg.id}" onclick="promptAddTracking(this)" title="Assign carrier tracking code">+ Track</button>
+                      <button class="action-btn btn-del" data-id="${pkg.id}" onclick="deleteOrder(this)" title="Delete order">✕</button>
+                    </div>
+                  </td>
                 </tr>
               `;
             })
@@ -487,6 +548,18 @@ function renderDashboardHtml(packages: PackageRecord[]): string {
           .btn-revert:hover {
             background: #fef3c7;
           }
+          .btn-sec {
+            border-color: #2563eb;
+            color: #1d4ed8;
+            background: #eff6ff;
+          }
+          .btn-sec:hover { background: #dbeafe; }
+          .btn-del {
+            border-color: #dc2626;
+            color: #b91c1c;
+            background: #fef2f2;
+          }
+          .btn-del:hover { background: #fee2e2; }
           @media (prefers-color-scheme: dark) {
             .action-btn {
               background: #262626;
@@ -502,6 +575,18 @@ function renderDashboardHtml(packages: PackageRecord[]): string {
             .btn-revert:hover {
               background: #3d301b;
             }
+            .btn-sec {
+              border-color: #3b82f6;
+              color: #93c5fd;
+              background: #1e293b;
+            }
+            .btn-sec:hover { background: #334155; }
+            .btn-del {
+              border-color: #ef4444;
+              color: #fca5a5;
+              background: #3b1d1d;
+            }
+            .btn-del:hover { background: #4f1d1d; }
           }
         </style>
       </head>
@@ -520,7 +605,7 @@ function renderDashboardHtml(packages: PackageRecord[]): string {
         </header>
 
         <div class="summary-box">
-          Tracking <strong>${packages.length}</strong> packages (${active.length} active, ${delivered.length} delivered).
+          Tracking <strong>${packages.length}</strong> packages (${active.length} active, ${misc.length} misc, ${delivered.length} delivered).
           Auto-sync runs every 30 minutes.
         </div>
 
@@ -529,6 +614,12 @@ function renderDashboardHtml(packages: PackageRecord[]): string {
         <section>
           <h2>Active Shipments (${active.length})</h2>
           ${renderTable(active, 'No active shipments currently in transit.')}
+        </section>
+
+        <section>
+          <h2>Misc / Manual Orders (${misc.length})</h2>
+          <p class="meta-text" style="margin-top: -6px; margin-bottom: 10px;">Untracked orders, pickup codes, or items unsupported by 17TRACK. Descriptions update from email; status is manual.</p>
+          ${renderMiscTable(misc, 'No miscellaneous or untracked orders.')}
         </section>
 
         <section>
@@ -620,6 +711,42 @@ function renderDashboardHtml(packages: PackageRecord[]): string {
             }
             await updateStatus(id, status);
           }
+
+          async function promptAddTracking(btn) {
+            const id = btn.getAttribute('data-id');
+            const code = prompt('Enter carrier tracking number for this order:');
+            if (!code || !code.trim()) return;
+            try {
+              const res = await fetch('/api/packages/' + id + '/tracking', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ trackingNumber: code.trim() }),
+              });
+              if (res.ok) {
+                window.location.reload();
+              } else {
+                const data = await res.json().catch(() => ({}));
+                alert('Failed to add tracking: ' + (data.error || 'Unknown error'));
+              }
+            } catch (err) {
+              alert('Error: ' + err.message);
+            }
+          }
+
+          async function deleteOrder(btn) {
+            const id = btn.getAttribute('data-id');
+            if (!confirm('Are you sure you want to delete order #' + id + '?')) return;
+            try {
+              const res = await fetch('/api/packages/' + id, { method: 'DELETE' });
+              if (res.ok) {
+                window.location.reload();
+              } else {
+                alert('Failed to delete order: ' + (await res.text()));
+              }
+            } catch (err) {
+              alert('Error: ' + err.message);
+            }
+          }
         </script>
       </body>
     </html>
@@ -672,6 +799,81 @@ export function createServer(): http.Server {
           res.end(JSON.stringify({ error: 'Invalid JSON body' }));
         }
       });
+      return;
+    }
+
+    // POST /api/packages/:id/misc -> Toggle or set is_misc flag
+    const miscMatch = reqUrl.pathname.match(/^\/api\/packages\/([0-9]+)\/misc$/);
+    if (req.method === 'POST' && miscMatch) {
+      const pkgId = Number(miscMatch[1]);
+      let body = '';
+      req.on('data', (chunk) => {
+        body += chunk;
+      });
+      req.on('end', () => {
+        try {
+          const payload = JSON.parse(body || '{}') as { isMisc?: boolean };
+          const isMisc = payload.isMisc !== undefined ? Boolean(payload.isMisc) : true;
+          const ok = setPackageMisc(pkgId, isMisc);
+          if (ok) {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ success: true, id: pkgId, isMisc }));
+          } else {
+            res.writeHead(404, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Package not found' }));
+          }
+        } catch {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Invalid JSON body' }));
+        }
+      });
+      return;
+    }
+
+    // POST /api/packages/:id/tracking -> Assign tracking number to a package (promotes misc to tracked)
+    const trackingMatch = reqUrl.pathname.match(/^\/api\/packages\/([0-9]+)\/tracking$/);
+    if (req.method === 'POST' && trackingMatch) {
+      const pkgId = Number(trackingMatch[1]);
+      let body = '';
+      req.on('data', (chunk) => {
+        body += chunk;
+      });
+      req.on('end', () => {
+        try {
+          const payload = JSON.parse(body || '{}') as { trackingNumber?: string };
+          if (!payload.trackingNumber || !payload.trackingNumber.trim()) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'trackingNumber is required' }));
+            return;
+          }
+          const ok = setPackageTrackingNumber(pkgId, payload.trackingNumber.trim());
+          if (ok) {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ success: true, id: pkgId, trackingNumber: payload.trackingNumber.trim() }));
+          } else {
+            res.writeHead(404, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Package not found or tracking number invalid' }));
+          }
+        } catch {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Invalid JSON body' }));
+        }
+      });
+      return;
+    }
+
+    // DELETE /api/packages/:id -> Delete a package / misc order
+    const deleteMatch = reqUrl.pathname.match(/^\/api\/packages\/([0-9]+)$/);
+    if (req.method === 'DELETE' && deleteMatch) {
+      const pkgId = Number(deleteMatch[1]);
+      const ok = deletePackage(pkgId);
+      if (ok) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: true, id: pkgId }));
+      } else {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Package not found' }));
+      }
       return;
     }
 

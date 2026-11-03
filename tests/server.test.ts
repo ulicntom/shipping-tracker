@@ -83,7 +83,7 @@ test('GET /api/packages returns JSON array', async () => {
       carrier: 'USPS',
       merchant: 'Target',
       itemSummary: 'Coffee Beans',
-      status: 'delivered',
+      status: 'shipped',
     },
   });
 
@@ -93,7 +93,7 @@ test('GET /api/packages returns JSON array', async () => {
 
   assert.strictEqual(json.length, 1);
   assert.strictEqual(json[0].trackingNumber, '9400123456789012345678');
-  assert.strictEqual(json[0].status, 'delivered');
+  assert.strictEqual(json[0].status, 'shipped');
 });
 
 test('POST /api/webhook accepts payload', async () => {

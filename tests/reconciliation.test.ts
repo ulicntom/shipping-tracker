@@ -1,6 +1,15 @@
 import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert';
-import { initDb, closeDb, reconcilePackage, getAllPackages, deduplicateExistingPackages, getDb } from '../src/db.ts';
+import {
+  initDb,
+  closeDb,
+  reconcilePackage,
+  getAllPackages,
+  getPackageById,
+  updatePackageFromCarrier,
+  deduplicateExistingPackages,
+  getDb,
+} from '../src/db.ts';
 import { extractWithRegex } from '../src/extractor.ts';
 
 beforeEach(() => {
@@ -74,8 +83,8 @@ test('reconcilePackage updates existing package via thread_id when tracking numb
 });
 
 test('reconcilePackage prevents status regression on out-of-order emails', () => {
-  // 1. Package already delivered
-  const delivered = reconcilePackage({
+  // 1. Initial package shipped
+  const initial = reconcilePackage({
     threadId: 'thread-2',
     messageId: 'msg-10',
     receivedAtIso: '2026-11-02T16:00:00.000Z',
@@ -85,10 +94,17 @@ test('reconcilePackage prevents status regression on out-of-order emails', () =>
       carrier: 'USPS',
       merchant: 'Best Buy',
       itemSummary: 'Headphones',
-      status: 'delivered',
+      status: 'shipped',
     },
   });
 
+  // Carrier (17TRACK) confirms delivery
+  updatePackageFromCarrier({
+    trackingNumber: '9400100000000000000000',
+    status: 'delivered',
+  });
+
+  const delivered = getPackageById(initial.id!)!;
   assert.strictEqual(delivered.status, 'delivered');
   assert.strictEqual(delivered.statusRank, 4);
 
@@ -106,8 +122,9 @@ test('reconcilePackage prevents status regression on out-of-order emails', () =>
   });
 
   assert.strictEqual(outOfOrder.id, delivered.id);
-  assert.strictEqual(outOfOrder.status, 'delivered', 'Status must not regress to ordered');
+  assert.strictEqual(outOfOrder.status, 'delivered', 'Must not regress from delivered to ordered');
   assert.strictEqual(outOfOrder.statusRank, 4);
+  assert.strictEqual(outOfOrder.itemSummary, 'Headphones', 'Must preserve item summary');
 });
 
 test('reconcilePackage matches by merchant + order_id across different thread IDs', () => {
@@ -199,7 +216,7 @@ test('reconcilePackage merges two previously separate records when tracking and 
   assert.strictEqual(merged.orderId, '0720009032610192351');
   assert.strictEqual(merged.merchant, 'UNIQLO');
   assert.strictEqual(merged.itemSummary, '2x Colorful Socks, 1x Half-Zip Pullover');
-  assert.strictEqual(merged.status, 'out_for_delivery');
+  assert.strictEqual(merged.status, 'shipped');
 });
 
 test('reconcilePackage archives previous tracking number into altTrackingNumbers on carrier handover', () => {
@@ -500,7 +517,8 @@ test('reconciliation maintains strict multi-merchant isolation and never merges 
   const baseusInDb = all.find((p) => p.orderId === '3077416781427671');
   assert.ok(baseusInDb, 'Baseus package must exist');
   assert.strictEqual(baseusInDb.trackingNumber, 'LR296447985NL', 'Primary tracking must NOT become N/A');
-  assert.strictEqual(baseusInDb.status, 'exception', 'Status updated without overwriting tracking number');
+  assert.strictEqual(baseusInDb.status, 'shipped', 'Status is driven by 17TRACK, not email');
+  assert.strictEqual(baseusInDb.lastEventText, 'Import customs clearance complete');
   assert.strictEqual(baseusInDb.latestLocation, 'LIEGE, AVALON, BE');
 
   // Verify altTrackingNumbers does NOT contain Uniqlo (CE471904212DE), MCHOSE (YT2630200704530542), or order numbers
@@ -567,5 +585,6 @@ test('extractWithRegex extracts true sender from courier delivery email without 
   assert.strictEqual(glsEmail.carrier, 'GLS');
   assert.strictEqual(glsEmail.merchant, 'GTS Alive s.r.o.');
   assert.notStrictEqual(glsEmail.merchant, 'Alza');
-  assert.strictEqual(glsEmail.status, 'out_for_delivery');
+  assert.strictEqual(glsEmail.status, 'shipped');
+  assert.strictEqual(glsEmail.lastEventText, 'Připraveno k vyzvednutí v AlzaBoxu');
 });

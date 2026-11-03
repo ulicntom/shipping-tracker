@@ -183,7 +183,9 @@ test('GET /api/health returns system status and package count', async () => {
 
 test('GET /auth/google redirects to Google OAuth endpoint', async () => {
   const originalId = process.env.GOOGLE_CLIENT_ID;
+  const originalSecret = process.env.GOOGLE_CLIENT_SECRET;
   process.env.GOOGLE_CLIENT_ID = 'test-client-id.apps.googleusercontent.com';
+  process.env.GOOGLE_CLIENT_SECRET = 'test-client-secret';
 
   try {
     const res = await fetch(`${baseUrl}/auth/google`, { redirect: 'manual' });
@@ -196,6 +198,8 @@ test('GET /auth/google redirects to Google OAuth endpoint', async () => {
     assert.ok(location.includes('oauth2callback'));
   } finally {
     process.env.GOOGLE_CLIENT_ID = originalId;
+    if (originalSecret === undefined) delete process.env.GOOGLE_CLIENT_SECRET;
+    else process.env.GOOGLE_CLIENT_SECRET = originalSecret;
   }
 });
 

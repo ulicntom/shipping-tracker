@@ -1,7 +1,12 @@
-import { getCarrierTrackingUrl } from './extractor.ts';
 import type { PackageRecord, TrackingCheckpoint } from './types.ts';
 
 /** Server-rendered dashboard: three package tables plus a small inline client script. */
+
+/** Public 17TRACK page for a tracking number (works for any carrier). */
+export function trackingUrl(trackingNumber?: string | null): string | null {
+  const code = (trackingNumber ?? '').trim();
+  return code ? `https://t.17track.net/en#nums=${encodeURIComponent(code)}` : null;
+}
 
 interface Column {
   header: string;
@@ -43,14 +48,14 @@ function renderTrackingCell(pkg: PackageRecord): string {
     return `<span class="muted">No code</span>`;
   }
 
-  const primaryUrl = getCarrierTrackingUrl(pkg.carrier, primary);
+  const primaryUrl = trackingUrl(primary);
   const primaryHtml = primaryUrl
     ? `<a href="${primaryUrl}" target="_blank" rel="noopener noreferrer"><code>${escapeHtml(primary)}</code></a>`
     : `<code>${escapeHtml(primary)}</code>`;
 
   const altHtml = altCodes
     .map((code) => {
-      const url = getCarrierTrackingUrl(pkg.carrier, code);
+      const url = trackingUrl(code);
       return url
         ? `<a href="${url}" target="_blank" rel="noopener noreferrer" class="alt-code"><code>${escapeHtml(code)}</code></a>`
         : `<code class="alt-code">${escapeHtml(code)}</code>`;

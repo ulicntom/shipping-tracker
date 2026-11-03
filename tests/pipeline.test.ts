@@ -6,7 +6,6 @@ import type { ParsedEmail } from '../src/types.ts';
 
 const originalFetch = globalThis.fetch;
 const originalKey = process.env.GEMINI_API_KEY;
-const originalMode = process.env.EXTRACTION_MODE;
 
 const upsEmail: ParsedEmail = {
   gmailMessageId: 'msg-ups',
@@ -34,25 +33,15 @@ afterEach(() => {
   globalThis.fetch = originalFetch;
   if (originalKey === undefined) delete process.env.GEMINI_API_KEY;
   else process.env.GEMINI_API_KEY = originalKey;
-  if (originalMode === undefined) delete process.env.EXTRACTION_MODE;
-  else process.env.EXTRACTION_MODE = originalMode;
 });
 
-test('selectShipments uses regex when there is no Gemini result', () => {
-  const shipments = selectShipments(upsEmail, undefined);
-  assert.strictEqual(shipments.length, 1);
-  assert.strictEqual(shipments[0].trackingNumber, '1Z12345E0205271688');
-  assert.strictEqual(shipments[0].carrier, 'UPS');
-});
-
-test('selectShipments trusts a Gemini "not shipping" verdict instead of falling back to regex', () => {
+test('selectShipments returns nothing when Gemini says not shipping', () => {
   const shipments = selectShipments(upsEmail, { gmailMessageId: 'msg-ups', isShipping: false, shipments: [] });
   assert.deepStrictEqual(shipments, []);
 });
 
 test('ingestEmails creates no package when Gemini says the email is not shipping', async () => {
   process.env.GEMINI_API_KEY = 'test-key';
-  delete process.env.EXTRACTION_MODE;
   mockGemini([{ gmailMessageId: 'msg-ups', isShipping: false, shipments: [] }]);
 
   const reconciled = await ingestEmails([upsEmail]);
@@ -62,18 +51,26 @@ test('ingestEmails creates no package when Gemini says the email is not shipping
   assert.ok(isEmailProcessed('msg-ups'));
 });
 
-test('ingestEmails uses regex in EXTRACTION_MODE=regex even with a Gemini key', async () => {
-  process.env.GEMINI_API_KEY = 'test-key';
-  process.env.EXTRACTION_MODE = 'regex';
+test('without GEMINI_API_KEY emails are left unprocessed for a later sync', async () => {
+  delete process.env.GEMINI_API_KEY;
   globalThis.fetch = async () => {
-    throw new Error('Gemini must not be called in regex mode');
+    throw new Error('no network calls expected');
   };
+  assert.strictEqual(await ingestEmails([upsEmail]), 0);
+  assert.strictEqual(isEmailProcessed('msg-ups'), false);
+});
 
-  const reconciled = await ingestEmails([upsEmail]);
-
-  assert.strictEqual(reconciled, 1);
-  const [pkg] = getAllPackages();
-  assert.strictEqual(pkg.trackingNumber, '1Z12345E0205271688');
+test('an email Gemini cannot answer is retried on later syncs, then skipped after 3 attempts', async () => {
+  process.env.GEMINI_API_KEY = 'test-key';
+  // Gemini answers, but leaves this email out
+  mockGemini([]);
+  for (let sync = 1; sync <= 2; sync++) {
+    await ingestEmails([upsEmail]);
+    assert.strictEqual(isEmailProcessed('msg-ups'), false, `still pending after sync ${sync}`);
+  }
+  await ingestEmails([upsEmail]);
+  assert.strictEqual(isEmailProcessed('msg-ups'), true);
+  assert.strictEqual(getAllPackages().length, 0);
 });
 
 // Shape of the real AliExpress email: current code in the text, an earlier code only in the tracking link
@@ -88,7 +85,11 @@ const aliHandoverEmail: ParsedEmail = {
 };
 
 test('a code that only appears in the email links becomes an alternate of the parcel', () => {
-  const [shipment, ...rest] = selectShipments(aliHandoverEmail, undefined);
+  const [shipment, ...rest] = selectShipments(aliHandoverEmail, {
+    gmailMessageId: 'msg-ali-export',
+    isShipping: true,
+    shipments: [{ isShipping: true, status: 'shipped', orderId: '3077428918307671', trackingNumber: 'DR4631417236E', merchant: 'AliExpress' }],
+  });
   assert.strictEqual(rest.length, 0);
   assert.strictEqual(shipment.trackingNumber, 'DR4631417236E');
   assert.strictEqual(shipment.orderId, '3077428918307671');
@@ -111,7 +112,14 @@ test('shipments of one order from one email collapse into one, keeping the code 
 });
 
 test('ingesting the email merges a code restored from 17TRACK without an order (Render cold start)', async () => {
-  process.env.EXTRACTION_MODE = 'regex';
+  process.env.GEMINI_API_KEY = 'test-key';
+  mockGemini([
+    {
+      gmailMessageId: 'msg-ali-export',
+      isShipping: true,
+      shipments: [{ orderId: '3077428918307671', trackingNumber: 'DR4631417236E', merchant: 'AliExpress', status: 'shipped' }],
+    },
+  ]);
   const ev = { status: 'shipped' as const, lastEventTimeIso: '2026-11-03T12:38:00.000Z', updatedAtIso: '2026-11-03T12:38:00.000Z' };
   insertFromCarrier({ trackingNumber: 'AP00100104267837', ...ev }, { merchant: 'AliExpress', itemSummary: 'DualShock board' });
   insertFromCarrier({ trackingNumber: 'DR4631417236E', ...ev }, { merchant: 'AliExpress', itemSummary: 'DualShock board' });
@@ -125,9 +133,8 @@ test('ingesting the email merges a code restored from 17TRACK without an order (
   assert.strictEqual(all[0].orderId, '3077428918307671');
 });
 
-test('a Gemini timeout is retried instead of sending every email to regex', async () => {
+test('a Gemini timeout is retried', async () => {
   process.env.GEMINI_API_KEY = 'test-key';
-  delete process.env.EXTRACTION_MODE;
   let calls = 0;
   globalThis.fetch = async () => {
     calls++;
@@ -140,5 +147,6 @@ test('a Gemini timeout is retried instead of sending every email to regex', asyn
   const reconciled = await ingestEmails([upsEmail]);
 
   assert.strictEqual(calls, 2);
-  assert.strictEqual(reconciled, 0, "Gemini's answer (not shipping) was used, not the regex fallback");
+  assert.strictEqual(reconciled, 0, "Gemini's answer (not shipping) was used");
+  assert.ok(isEmailProcessed('msg-ups'));
 });

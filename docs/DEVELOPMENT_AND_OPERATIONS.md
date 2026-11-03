@@ -15,9 +15,8 @@ Copy `.env.example` to `.env`.
 | `DASHBOARD_PASSWORD` | on any public host | enables HTTP Basic auth (any username) on everything except `/api/health` |
 | `GMAIL_REFRESH_TOKEN` | headless hosts | bootstraps Gmail access when the DB has no tokens (`npm run print-token`) |
 | `SEVENTEENTRACK_EMAIL`, `SEVENTEENTRACK_PASSWORD` | for live status | 17TRACK consumer account |
-| `GEMINI_API_KEY` | optional | Gemini extraction; without it, regex only |
+| `GEMINI_API_KEY` | yes | Gemini extraction (the only extractor); without it, emails wait unprocessed |
 | `GEMINI_MODEL` | optional | default `gemini-3.5-flash` |
-| `EXTRACTION_MODE` | optional | `regex` forces regex even with a Gemini key (0 Gemini calls) |
 | `TRACKER_DB_PATH` | optional | default `./tracker.sqlite` |
 | `PORT` / `AUTH_PORT` | optional | dashboard port / `npm run auth` callback port (both default 3000) |
 
@@ -26,8 +25,8 @@ Copy `.env.example` to `.env`.
 - **Tests**: `npm test`. All tests use in-memory SQLite and mocked `fetch`; none reach Gmail, Gemini or 17TRACK.
 - **Types**: `npm run typecheck`.
 - **Local run**: `npm run auth` once, then `npm start` and open http://localhost:3000.
-- **One-shot sync**: `npm run sync` (add `EXTRACTION_MODE=regex` to spend no Gemini quota).
-- **See what extraction would produce**: `npm run extract:month` (last 30 days of Gmail, no package writes) or `npm run test:extract` (built-in samples).
+- **One-shot sync**: `npm run sync`.
+- **See what extraction would produce**: `npm run extract:month` (Gemini over the last 30 days of unprocessed Gmail, no package writes).
 - **Fix a wrong "delivered"**: the dashboard's ↩ Revert button, or `npm run revert <id> [shipped|out_for_delivery|ordered]`.
 - **Duplicate rows from older versions**: back up `tracker.sqlite`, then `npm run dedupe`.
 - **Inspect the DB**:
@@ -48,6 +47,6 @@ Copy `.env.example` to `.env`.
 ## Troubleshooting
 
 - **Dashboard buttons do nothing**: the inline client script failed to parse. `npm test` checks it with `node:vm`.
-- **Gemini 429/503**: set `EXTRACTION_MODE=regex` until quota recovers.
+- **Gemini 429/503 or timeouts**: nothing to do. Unanswered emails stay unprocessed and are retried on the next sync; an email is only given up on after 3 syncs without an answer.
 - **Gmail token expired or revoked**: run `npm run auth` locally (or use Connect Gmail on the dashboard), then update `GMAIL_REFRESH_TOKEN` on the host from `npm run print-token`.
 - **17TRACK statuses stop updating**: the buyer API is unofficial; see `docs/17TRACK_INTEGRATION.md`.

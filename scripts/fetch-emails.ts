@@ -1,5 +1,5 @@
 import { getValidAccessToken, fetchUnreadShippingEmails } from '../src/gmail.ts';
-import { getCarrierTrackingUrl } from '../src/extractor.ts';
+import { trackingUrl as getTrackingUrl } from '../src/views.ts';
 import { extractEmails, shippingQuery } from '../src/pipeline.ts';
 import type { ExtractedShipment } from '../src/types.ts';
 import { getDb, getTokens, initDb } from '../src/db.ts';
@@ -163,7 +163,7 @@ async function main() {
     if (shipments.length > 0) extractedCount++;
 
     for (const shipment of shipments) {
-      const trackingUrl = getCarrierTrackingUrl(shipment.carrier, shipment.trackingNumber, shipment.orderId);
+      const trackingUrl = getTrackingUrl(shipment.trackingNumber);
       if (shipment.trackingNumber) {
         uniqueTracking.set(shipment.trackingNumber, {
           carrier: shipment.carrier ?? null,

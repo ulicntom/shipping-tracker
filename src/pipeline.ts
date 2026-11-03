@@ -1,11 +1,13 @@
-import { markEmailProcessed, reconcilePackage } from './db.ts';
+import { markEmailProcessed, reconcilePackage, recordExtractionAttempt } from './db.ts';
 import { getValidAccessToken, fetchUnreadShippingEmails } from './gmail.ts';
-import { extractBatchWithGemini, extractShipmentsWithRegex } from './extractor.ts';
+import { extractBatchWithGemini } from './extractor.ts';
 import { syncCarrierStatuses } from './carrier.ts';
 import type { BatchExtractionResult, ExtractedShipment, ParsedEmail } from './types.ts';
 import { isValidTrackingNumber } from './rules.ts';
 
 const LOOKBACK_DAYS = 30;
+/** Syncs an email may go unanswered by Gemini before it is given up on (marked not shipping). */
+const MAX_EXTRACTION_ATTEMPTS = 3;
 const SHIPPING_KEYWORDS = [
   'shipped', 'tracking', 'dispatched', 'parcel', 'delivery',
   'zásilka', 'zasilka', 'balík', 'balik', 'odesláno', 'odeslano', 'doručení', 'doruceni', 'přepravě', 'preprave',
@@ -17,16 +19,9 @@ export interface SyncResult {
   carrierUpdates?: number;
 }
 
-/**
- * Picks the shipments for one email. Gemini's answer wins when it has one, including
- * "not shipping"; regex is used only when Gemini is off, failed, or skipped this email.
- */
-export function selectShipments(email: ParsedEmail, geminiResult?: BatchExtractionResult): ExtractedShipment[] {
-  const shipments = geminiResult
-    ? geminiResult.isShipping
-      ? geminiResult.shipments
-      : []
-    : extractShipmentsWithRegex(email);
+/** Shipments for one email from Gemini's answer: none when it says "not shipping". */
+export function selectShipments(email: ParsedEmail, geminiResult: BatchExtractionResult): ExtractedShipment[] {
+  const shipments = geminiResult.isShipping ? geminiResult.shipments : [];
   return consolidateShipments(email, shipments.filter((s) => s.isShipping));
 }
 
@@ -82,37 +77,49 @@ export function consolidateShipments(email: ParsedEmail, shipments: ExtractedShi
 }
 
 function geminiKey(): string | undefined {
-  if (process.env.EXTRACTION_MODE === 'regex') return undefined;
   return process.env.GEMINI_API_KEY?.trim() || undefined;
 }
 
 /**
- * Extracts shipments for every email (Gemini batch when enabled, regex otherwise), without touching the DB.
- * Emails that are not shipping-related map to an empty array.
+ * Extracts shipments with Gemini (the only extractor). The map holds an entry for each email Gemini
+ * answered (an empty array when it is not shipping); emails it couldn't answer are left out.
  */
 export async function extractEmails(emails: ParsedEmail[]): Promise<Map<string, ExtractedShipment[]>> {
-  let geminiResults = new Map<string, BatchExtractionResult>();
   const apiKey = geminiKey();
-  if (apiKey && emails.length > 0) {
-    console.log(`[SYNC] Batch extracting ${emails.length} emails with Gemini...`);
-    try {
-      geminiResults = await extractBatchWithGemini(emails, apiKey);
-    } catch (err) {
-      console.warn('[SYNC] Batch Gemini extraction failed, falling back to deterministic regex:', err);
-    }
-  }
-  return new Map(emails.map((e) => [e.gmailMessageId, selectShipments(e, geminiResults.get(e.gmailMessageId))]));
+  if (!apiKey || emails.length === 0) return new Map();
+  console.log(`[SYNC] Extracting ${emails.length} emails with Gemini...`);
+  const results = await extractBatchWithGemini(emails, apiKey);
+  return new Map(
+    emails
+      .filter((e) => results.has(e.gmailMessageId))
+      .map((e) => [e.gmailMessageId, selectShipments(e, results.get(e.gmailMessageId)!)])
+  );
 }
 
-/** Extracts and reconciles emails into package records, marking each email processed. */
+/**
+ * Extracts and reconciles emails into package records. Answered emails are marked processed;
+ * unanswered ones stay unprocessed so the next sync retries them, until MAX_EXTRACTION_ATTEMPTS.
+ */
 export async function ingestEmails(emails: ParsedEmail[]): Promise<number> {
+  if (emails.length > 0 && !geminiKey()) {
+    console.warn('[SYNC] GEMINI_API_KEY is not set: emails are left unprocessed until it is.');
+    return 0;
+  }
   const extracted = await extractEmails(emails);
   let reconciled = 0;
   // Gmail lists newest first; apply emails in the order they happened so the newest code wins
   const chronological = [...emails].sort((a, b) => a.receivedAtIso.localeCompare(b.receivedAtIso));
   for (const email of chronological) {
     try {
-      const shipments = extracted.get(email.gmailMessageId) ?? [];
+      const shipments = extracted.get(email.gmailMessageId);
+      if (!shipments) {
+        const attempts = recordExtractionAttempt(email.gmailMessageId);
+        if (attempts >= MAX_EXTRACTION_ATTEMPTS) {
+          console.warn(`[SYNC] Gemini gave no answer for "${email.subject}" after ${attempts} syncs; skipping it.`);
+          markEmailProcessed(email.gmailMessageId, email.receivedAtIso, false);
+        }
+        continue;
+      }
       for (const shipment of shipments) {
         reconcilePackage({
           threadId: email.threadId,

@@ -11,7 +11,6 @@ import {
   getDb,
   insertFromCarrier,
 } from '../src/db.ts';
-import { extractWithRegex } from '../src/extractor.ts';
 
 beforeEach(() => {
   initDb(':memory:');
@@ -303,30 +302,6 @@ test('reconcilePackage does not conflate different orders sharing the same threa
   assert.strictEqual(order2.trackingNumber, 'LR296447985NL');
 });
 
-test('extractWithRegex extracts full Uniqlo order IDs without truncation or Number keyword', () => {
-  const confirmation = extractWithRegex({
-    gmailMessageId: 'msg-u1',
-    threadId: 'th-u1',
-    receivedAtIso: '2026-10-19T23:51:33.000Z',
-    subject: 'Thank you for your UNIQLO purchase!',
-    sender: 'Uniqlo <noreply-eu@uniqlo.eu>',
-    cleanBody: 'Order Number: 0720009032610192351-3649415\nEstimated Delivery Date: 23/10/2026',
-  });
-  assert.strictEqual(confirmation.orderId, '0720009032610192351-3649415');
-  assert.notStrictEqual(confirmation.orderId, 'Number');
-
-  const delivery = extractWithRegex({
-    gmailMessageId: 'msg-u2',
-    threadId: 'th-u2',
-    receivedAtIso: '2026-10-23T14:45:31.000Z',
-    subject: 'Your order has been delivered',
-    sender: 'UNIQLO <noreply-eu@uniqlo.eu>',
-    cleanBody: 'Your order 0720009032610192351-3649415 has been delivered.',
-  });
-  assert.strictEqual(delivery.orderId, '0720009032610192351-3649415');
-  assert.notStrictEqual(delivery.orderId, '072000903261019235', 'Must not truncate at 18 digits');
-});
-
 test('deduplicateExistingPackages merges duplicate packages sharing tracking number or prefix order IDs', () => {
   const db = getDb();
 
@@ -547,49 +522,6 @@ test('reconciliation maintains strict multi-merchant isolation and never merges 
   assert.strictEqual(gtsInDb.merchant, 'GTS Alive s.r.o.');
 });
 
-test('extractWithRegex rejects non-shipping invoices and billing emails', () => {
-  const invoice = extractWithRegex({
-    gmailMessageId: 'msg-inv-1',
-    threadId: 'th-inv-1',
-    receivedAtIso: '2026-10-20T10:00:00.000Z',
-    subject: 'Your invoice is here for order 0720009032610192351-3649415',
-    sender: 'Uniqlo <noreply-eu@uniqlo.eu>',
-    cleanBody: 'Here is your invoice. Delivery address: Main Street 12. Delivery charge: €4.95.',
-  });
-
-  assert.strictEqual(invoice.isShipping, false, 'Non-shipping invoice must be marked isShipping=false');
-
-  const faktura = extractWithRegex({
-    gmailMessageId: 'msg-fak-1',
-    threadId: 'th-fak-1',
-    receivedAtIso: '2026-10-21T10:00:00.000Z',
-    subject: 'Faktura k objednávce 1066044082',
-    sender: 'Alza <obchod@alza.cz>',
-    cleanBody: 'Zasíláme vám daňový doklad k objednávce 1066044082. Děkujeme za nákup.',
-  });
-
-  assert.strictEqual(faktura.isShipping, false, 'Faktura without tracking must be marked isShipping=false');
-});
-
-test('extractWithRegex extracts true sender from courier delivery email without confusing with AlzaBox', () => {
-  const glsEmail = extractWithRegex({
-    gmailMessageId: 'msg-gls-alzabox',
-    threadId: 'th-gls-alzabox',
-    receivedAtIso: '2026-10-21T10:35:00.000Z',
-    subject: 'GLS - Váš balík od GTS Alive s.r.o. je připraven k vyzvednutí',
-    sender: 'GLS Czech Republic <noreply@gls-czech.com>',
-    cleanBody: 'Váš balík 5043324665 od GTS Alive s.r.o. je připraven k vyzvednutí v AlzaBoxu.',
-  });
-
-  assert.strictEqual(glsEmail.isShipping, true);
-  assert.strictEqual(glsEmail.trackingNumber, '5043324665');
-  assert.strictEqual(glsEmail.carrier, 'GLS');
-  assert.strictEqual(glsEmail.merchant, 'GTS Alive s.r.o.');
-  assert.notStrictEqual(glsEmail.merchant, 'Alza');
-  assert.strictEqual(glsEmail.status, 'shipped');
-  assert.strictEqual(glsEmail.lastEventText, 'Připraveno k vyzvednutí v AlzaBoxu');
-});
-
 test('reconcilePackage matches tracking numbers case-insensitively', () => {
   const first = reconcilePackage({
     threadId: 'th-case-1',
@@ -717,4 +649,19 @@ test('npm run dedupe folds existing same-order rows into one package', () => {
   assert.strictEqual(rest.length, 0);
   assert.strictEqual(pkg.trackingNumber, 'DR4631417236E');
   assert.strictEqual(pkg.status, 'shipped');
+});
+
+test('a known tracking code reported as the order ID updates that package instead of creating a Misc row', () => {
+  const uniqlo = reconcilePackage({
+    threadId: 'th-uq', messageId: 'm-uq', receivedAtIso: '2026-10-21T10:00:00.000Z',
+    shipment: { isShipping: true, orderId: '0720009032610192351-3649415', trackingNumber: 'CE471904212DE', merchant: 'UNIQLO', status: 'shipped' },
+  });
+  const post = reconcilePackage({
+    threadId: 'th-cp', messageId: 'm-cp', receivedAtIso: '2026-10-22T10:00:00.000Z',
+    shipment: { isShipping: true, orderId: 'CE471904212DE', merchant: 'Unknown', itemSummary: 'MZ Obchodní balík', status: 'ordered' },
+  });
+  assert.strictEqual(post.id, uniqlo.id);
+  assert.strictEqual(getAllPackages().length, 1);
+  assert.strictEqual(post.orderId, '0720009032610192351-3649415');
+  assert.strictEqual(post.merchant, 'UNIQLO');
 });

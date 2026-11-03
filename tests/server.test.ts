@@ -3,7 +3,7 @@ import assert from 'node:assert';
 import vm from 'node:vm';
 import type { AddressInfo } from 'node:net';
 import { createServer } from '../src/server.ts';
-import { getCarrierTrackingUrl } from '../src/extractor.ts';
+import { trackingUrl } from '../src/views.ts';
 import { initDb, closeDb, reconcilePackage } from '../src/db.ts';
 
 // Background work started by requests (e.g. the post-login sync) must never reach real services.
@@ -36,24 +36,24 @@ afterEach(async () => {
   closeDb();
 });
 
-test('getCarrierTrackingUrl generates accurate carrier links', () => {
+test('trackingUrl links any code to its 17TRACK page', () => {
   assert.strictEqual(
-    getCarrierTrackingUrl('UPS', '1Z9999999999999999'),
+    trackingUrl('1Z9999999999999999'),
     'https://t.17track.net/en#nums=1Z9999999999999999'
   );
   assert.strictEqual(
-    getCarrierTrackingUrl('USPS', '9400111899562549887712'),
+    trackingUrl('9400111899562549887712'),
     'https://t.17track.net/en#nums=9400111899562549887712'
   );
   assert.strictEqual(
-    getCarrierTrackingUrl('FedEx', '123456789012'),
+    trackingUrl('123456789012'),
     'https://t.17track.net/en#nums=123456789012'
   );
   assert.strictEqual(
-    getCarrierTrackingUrl('DHL Express', '1234567890'),
+    trackingUrl('1234567890'),
     'https://t.17track.net/en#nums=1234567890'
   );
-  assert.strictEqual(getCarrierTrackingUrl(null, ''), null);
+  assert.strictEqual(trackingUrl(''), null);
 });
 
 test('GET / renders dashboard with packages', async () => {

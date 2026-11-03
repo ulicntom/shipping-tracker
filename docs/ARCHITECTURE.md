@@ -2,13 +2,11 @@
 
 ```mermaid
 flowchart LR
-    G[Gmail search<br/>gmail.ts] --> X{Gemini key and<br/>EXTRACTION_MODE != regex?}
-    X -->|yes| GM[Gemini batch<br/>extractor.ts]
-    X -->|no| RX[Regex<br/>extractor.ts]
-    GM -->|not shipping| SKIP[skip email]
-    GM -->|no answer / error| RX
-    GM --> R[reconcilePackage<br/>db.ts]
-    RX --> R
+    G[Gmail search<br/>gmail.ts] --> GM[Gemini batch<br/>extractor.ts]
+    GM -->|not shipping| SKIP[mark processed]
+    GM -->|no answer / error| LATER[left unprocessed,<br/>retried next sync]
+    GM --> CS[consolidateShipments<br/>pipeline.ts]
+    CS --> R[reconcilePackage<br/>db.ts]
     R --> DB[(SQLite)]
     DB --> C[17TRACK sync<br/>carrier.ts]
     C --> DB
@@ -20,14 +18,14 @@ The sync runs at startup, every 30 minutes, after a web Gmail login, and on dema
 ## Extraction
 
 - **Gemini** (`extractBatchWithGemini`): 5 emails per request with a JSON response schema. Calls are paced at least 4.2 s apart (free tier: 15 RPM), and 429/5xx responses get up to 3 retries that honour `Retry-After`. The model comes from `GEMINI_MODEL` (default `gemini-3.5-flash`).
-- **Regex** (`extractShipmentsWithRegex`) covers UPS, YunExpress, Amazon TBA, Packeta, Česká pošta/Balíkovna, Cainiao, UPU S10, USPS, FedEx, DHL, PPL, DPD and GLS. It also handles tracking/order IDs in courier links and multi-package digests.
-- **Gemini failures:** each Gemini batch of 5 is retried on 429/5xx, timeouts and network errors. A batch that still fails sends only its own emails to regex.
-- **One shipment per parcel** (`consolidateShipments` in `pipeline.ts`, for both paths):
+- **Gemini is the only extractor.** There is no regex fallback; without `GEMINI_API_KEY`, emails are left unprocessed and only 17TRACK statuses refresh.
+- **Gemini failures:** each Gemini batch of 5 is retried on 429/5xx, timeouts and network errors. Emails Gemini still doesn't answer, whether the batch failed or the email was missing from the answer, stay unprocessed and are retried on the next sync. After 3 syncs without an answer, an email is logged and marked not shipping (`extraction_attempts` table), so it can't burn quota forever.
+- **One shipment per parcel** (`consolidateShipments` in `pipeline.ts`):
   - shipments with the same order ID collapse into one, with the code named in the subject or text as the main code;
   - a different code that the `[Extracted Link Data]` block pairs with the same order becomes an alternate. AliExpress names the current code in the text and an earlier one only in its tracking link.
 
   Reconciliation records these alternates and merges in any row that already holds one, such as a code restored from 17TRACK without an order.
-- Both paths drop placeholder identifiers (`N/A`, `Number`, …), and both set status from the tracking number: `shipped` if there is one, `ordered` if not. Emails never decide delivery.
+- Placeholder identifiers (`N/A`, `Number`, …) are dropped, and status is set from the tracking number: `shipped` if there is one, `ordered` if not. Emails never decide delivery.
 
 ## Reconciliation
 
@@ -74,6 +72,10 @@ The file is `TRACKER_DB_PATH` (default `./tracker.sqlite`), opened in WAL mode w
 ### `processed_emails`
 
 `gmail_message_id` (PK), `received_at_iso`, `is_shipping`. Each email is extracted only once.
+
+### `extraction_attempts`
+
+`gmail_message_id` (PK) and `attempts`: syncs in which Gemini gave no answer for that email (see Extraction).
 
 ### `auth_tokens`
 

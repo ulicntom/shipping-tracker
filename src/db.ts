@@ -69,6 +69,11 @@ export function initDb(dbPath: string = process.env.TRACKER_DB_PATH || 'tracker.
       is_shipping INTEGER NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS extraction_attempts (
+      gmail_message_id TEXT PRIMARY KEY,
+      attempts INTEGER NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS packages (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       thread_id TEXT NOT NULL DEFAULT '',
@@ -144,6 +149,16 @@ export function markEmailProcessed(id: string, receivedAtIso: string, isShipping
       received_at_iso = excluded.received_at_iso,
       is_shipping = excluded.is_shipping
   `).run(id, receivedAtIso, isShipping ? 1 : 0);
+}
+
+/** Counts a sync in which Gemini gave no answer for this email; returns the total so far. */
+export function recordExtractionAttempt(id: string): number {
+  const row = getDb().prepare(`
+    INSERT INTO extraction_attempts (gmail_message_id, attempts) VALUES (?, 1)
+    ON CONFLICT(gmail_message_id) DO UPDATE SET attempts = attempts + 1
+    RETURNING attempts
+  `).get(id) as { attempts: number };
+  return row.attempts;
 }
 
 export function getTokens(): OAuthTokens | null {
@@ -353,7 +368,14 @@ export interface ReconcileInput {
  *   - otherwise → new Misc order (`ordered`, is_misc = 1).
  */
 export function reconcilePackage(input: ReconcileInput): PackageRecord {
-  const { threadId, messageId, shipment, receivedAtIso } = input;
+  const { threadId, messageId, shipment: extracted, receivedAtIso } = input;
+  // Extractors sometimes report a carrier code as the order ID (e.g. a Česká pošta email for a
+  // UNIQLO parcel). If no tracking number was found and the "order" is a code we already track,
+  // it is that parcel's tracking number.
+  const shipment =
+    !extracted.trackingNumber && extracted.orderId && isValidTrackingNumber(extracted.orderId) && findByTracking(extracted.orderId.trim())
+      ? { ...extracted, trackingNumber: extracted.orderId.trim(), orderId: null }
+      : extracted;
   const tracking = isValidTrackingNumber(shipment.trackingNumber) ? shipment.trackingNumber!.trim() : null;
   const orderId = isValidOrderId(shipment.orderId) ? shipment.orderId!.trim() : null;
   const merchant = trimOrNull(shipment.merchant);

@@ -16,6 +16,7 @@
     "build": "npm install && tsc -p tsconfig.build.json",
     "test:extract": "node --experimental-strip-types --dns-result-order=ipv4first --env-file-if-exists=.env src/test-extractor.ts",
     "extract:month": "node --experimental-strip-types --dns-result-order=ipv4first --env-file-if-exists=.env scripts/fetch-emails.ts 30",
+    "revert": "node --experimental-strip-types --env-file-if-exists=.env -e 'import { initDb, setPackageStatus } from \"./src/db.ts\"; initDb(); const id = Number(process.argv[1]); if (!id) { console.log(\"Usage: npm run revert <package-id> [status]\"); process.exit(1); } const status = process.argv[2] || \"shipped\"; const ok = setPackageStatus(id, status); console.log(ok ? `\\x1b[32m✔ Package #${id} reverted to ${status}\\x1b[0m` : `\\x1b[31m❌ Package #${id} not found\\x1b[0m`);'",
     "print-token": "node --experimental-strip-types --env-file-if-exists=.env -e 'import { initDb, getTokens } from \"./src/db.ts\"; initDb(); const t = getTokens(); if (t?.refreshToken) console.log(\"\\x1b[32m✔ GMAIL_REFRESH_TOKEN=\" + t.refreshToken + \"\\x1b[0m\"); else console.log(\"No refresh token found. Run npm run auth first.\");'",
     "gen-key": "node -e \"console.log(require('node:crypto').randomBytes(32).toString('hex'))\""
   },

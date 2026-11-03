@@ -285,7 +285,9 @@ function renderDashboardHtml(packages: PackageRecord[]): string {
 
               const actionBtn =
                 pkg.status !== 'delivered' && pkg.id
-                  ? `<button class="action-btn" onclick="markDelivered(${pkg.id})">Mark Delivered</button>`
+                  ? `<button class="action-btn" data-id="${pkg.id}" data-name="${escapeHtml(pkg.merchant || 'Package')}" onclick="markDelivered(this)">Mark Delivered</button>`
+                  : pkg.id
+                  ? `<button class="action-btn btn-revert" data-id="${pkg.id}" data-name="${escapeHtml(pkg.merchant || 'Package')}" onclick="revertStatus(this)">↩ Revert</button>`
                   : '<span class="meta-text">—</span>';
 
               return `
@@ -434,6 +436,14 @@ function renderDashboardHtml(packages: PackageRecord[]): string {
             white-space: nowrap;
           }
           .action-btn:hover { background: #e8e8e8; }
+          .btn-revert {
+            border-color: #d97706;
+            color: #b45309;
+            background: #fffbeb;
+          }
+          .btn-revert:hover {
+            background: #fef3c7;
+          }
           @media (prefers-color-scheme: dark) {
             .action-btn {
               background: #262626;
@@ -441,6 +451,14 @@ function renderDashboardHtml(packages: PackageRecord[]): string {
               color: #eee;
             }
             .action-btn:hover { background: #383838; }
+            .btn-revert {
+              border-color: #f59e0b;
+              color: #fbbf24;
+              background: #2a2215;
+            }
+            .btn-revert:hover {
+              background: #3d301b;
+            }
           }
         </style>
       </head>
@@ -515,13 +533,12 @@ function renderDashboardHtml(packages: PackageRecord[]): string {
             }
           }
 
-          async function markDelivered(id) {
-            if (!confirm('Mark package #' + id + ' as Delivered?')) return;
+          async function updateStatus(id, status) {
             try {
               const res = await fetch('/api/packages/' + id + '/status', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ status: 'delivered' }),
+                body: JSON.stringify({ status }),
               });
               if (res.ok) {
                 window.location.reload();
@@ -531,6 +548,34 @@ function renderDashboardHtml(packages: PackageRecord[]): string {
             } catch (err) {
               alert('Error: ' + err.message);
             }
+          }
+
+          async function markDelivered(btn) {
+            const id = btn.getAttribute('data-id');
+            const name = btn.getAttribute('data-name') || 'Package';
+            if (!confirm('Mark "' + name + '" (#' + id + ') as Delivered?')) return;
+            await updateStatus(id, 'delivered');
+          }
+
+          async function revertStatus(btn) {
+            const id = btn.getAttribute('data-id');
+            const name = btn.getAttribute('data-name') || 'Package';
+            const choice = prompt(
+              'Revert "' + name + '" (#' + id + ') to status:\n1 = shipped (default)\n2 = out_for_delivery\n3 = ordered',
+              'shipped'
+            );
+            if (choice === null) return;
+            let status = choice.trim().toLowerCase();
+            if (status === '1') status = 'shipped';
+            else if (status === '2') status = 'out_for_delivery';
+            else if (status === '3') status = 'ordered';
+
+            const valid = ['shipped', 'out_for_delivery', 'ordered'];
+            if (!valid.includes(status)) {
+              alert('Invalid status. Please enter shipped, out_for_delivery, or ordered.');
+              return;
+            }
+            await updateStatus(id, status);
           }
         </script>
       </body>

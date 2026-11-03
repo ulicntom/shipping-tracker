@@ -136,6 +136,27 @@ test('POST /api/packages/:id/status manually updates package status', async () =
   const list = (await getRes.json()) as Array<{ id: number; status: string }>;
   const updated = list.find((p) => p.id === pkg.id);
   assert.strictEqual(updated?.status, 'delivered');
+
+  // Verify dashboard renders Revert button for delivered package
+  const dashRes = await fetch(`${baseUrl}/`);
+  const html = await dashRes.text();
+  assert.ok(html.includes('btn-revert'));
+  assert.ok(html.includes('revertStatus(this)'));
+
+  // Revert back to shipped
+  const revertRes = await fetch(`${baseUrl}/api/packages/${pkg.id}/status`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ status: 'shipped' }),
+  });
+  assert.strictEqual(revertRes.status, 200);
+  const revertJson = (await revertRes.json()) as { success: boolean; status: string };
+  assert.strictEqual(revertJson.status, 'shipped');
+
+  const checkRes = await fetch(`${baseUrl}/api/packages`);
+  const checkList = (await checkRes.json()) as Array<{ id: number; status: string }>;
+  const reverted = checkList.find((p) => p.id === pkg.id);
+  assert.strictEqual(reverted?.status, 'shipped');
 });
 
 test('GET /api/health returns system status and package count', async () => {

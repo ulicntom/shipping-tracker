@@ -506,6 +506,17 @@ export function reconcilePackage(input: ReconcileInput): PackageRecord {
   }
 
   // CASE C: Insert brand new package
+  // Guard against phantom packages with no tracking number, no order ID, and no merchant
+  if (!shipment.trackingNumber?.trim() && !shipment.orderId?.trim() && !shipment.merchant?.trim()) {
+    return {
+      threadId,
+      lastGmailMessageId: messageId,
+      status: 'ordered',
+      statusRank: 1,
+      updatedAtIso: receivedAtIso,
+    };
+  }
+
   const orderedAtIso = shipment.status === 'ordered' ? receivedAtIso : null;
 
   db.prepare(`

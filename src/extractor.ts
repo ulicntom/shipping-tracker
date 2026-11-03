@@ -496,6 +496,13 @@ export function extractWithRegex(email: ParsedEmail): ExtractedShipment {
     }
   }
 
+  // Exclude account verification, welcome messages, OTPs, and password resets
+  const isAccountNotice =
+    !trackingNumber &&
+    /\b(verification code|verify your email|confirm your email|welcome to|account is ready|activate your account|password reset|security code|two-factor|authenticator|přístupový kód|ověřovací kód)\b/i.test(
+      fullText
+    );
+
   // Exclude food delivery and digital invoices unless an explicit parcel tracking number is found
   const isExcludedService =
     !trackingNumber &&
@@ -503,11 +510,11 @@ export function extractWithRegex(email: ParsedEmail): ExtractedShipment {
       fullText
     );
 
+  const hasShippingContext = /ship|delivery|package|balík|balicek|zasilka|zásilka|doručení|doprava/i.test(fullText);
   const isShipping = Boolean(
     !isExcludedService &&
-    (trackingNumber ||
-      orderId ||
-      /ship|delivery|tracking|package|order|balík|balicek|zasilka|zásilka|doručení|doprava/i.test(fullText))
+    !isAccountNotice &&
+    (trackingNumber || (orderId && merchant) || (hasShippingContext && (trackingNumber || orderId || merchant)))
   );
 
   let lastEventText: string | null = null;
@@ -646,7 +653,10 @@ export async function extractShipments(email: ParsedEmail): Promise<ExtractedShi
     try {
       const batchRes = await extractBatchWithGemini([email], apiKey.trim());
       const res = batchRes.get(email.gmailMessageId);
-      if (res && res.shipments.length > 0) {
+      if (res) {
+        if (!res.isShipping || res.shipments.length === 0) {
+          return [];
+        }
         return res.shipments;
       }
     } catch (err) {

@@ -6,6 +6,15 @@ import { createServer } from '../src/server.ts';
 import { getCarrierTrackingUrl } from '../src/extractor.ts';
 import { initDb, closeDb, reconcilePackage } from '../src/db.ts';
 
+// Background work started by requests (e.g. the post-login sync) must never reach real services.
+const realFetch = globalThis.fetch;
+globalThis.fetch = async (input, init) => {
+  const url = input instanceof Request ? input.url : String(input);
+  if (url.startsWith('http://127.0.0.1')) return realFetch(input, init);
+  if (url.includes('gmail.googleapis.com')) return Response.json({ messages: [] });
+  throw new Error(`Unexpected network call in tests: ${url}`);
+};
+
 let server: ReturnType<typeof createServer>;
 let baseUrl = '';
 
@@ -112,18 +121,6 @@ test('GET /api/packages returns JSON array', async () => {
   assert.strictEqual(json[0].status, 'shipped');
 });
 
-test('POST /api/webhook accepts payload', async () => {
-  const res = await fetch(`${baseUrl}/api/webhook`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ event: 'delivery_update', tracking: '1Z999' }),
-  });
-
-  assert.strictEqual(res.status, 200);
-  const json = (await res.json()) as { received: boolean };
-  assert.strictEqual(json.received, true);
-});
-
 test('POST /api/packages/:id/status manually updates package status', async () => {
   const pkg = reconcilePackage({
     threadId: 'th-manual-1',
@@ -227,12 +224,63 @@ test('GET /oauth2callback exchanges authorization code for tokens and redirects'
   };
 
   try {
-    const res = await fetch(`${baseUrl}/oauth2callback?code=mock-auth-code`, { redirect: 'manual' });
+    // A callback without a state issued by /auth/google is rejected
+    const forged = await fetch(`${baseUrl}/oauth2callback?code=mock-auth-code&state=forged`, { redirect: 'manual' });
+    assert.strictEqual(forged.status, 400);
+
+    const start = await fetch(`${baseUrl}/auth/google`, { redirect: 'manual' });
+    const state = new URL(start.headers.get('location')!).searchParams.get('state');
+    assert.ok(state);
+
+    const res = await fetch(`${baseUrl}/oauth2callback?code=mock-auth-code&state=${state}`, { redirect: 'manual' });
     assert.strictEqual(res.status, 302);
     assert.strictEqual(res.headers.get('location'), '/?connected=1');
+
+    // State is single-use
+    const replay = await fetch(`${baseUrl}/oauth2callback?code=mock-auth-code&state=${state}`, { redirect: 'manual' });
+    assert.strictEqual(replay.status, 400);
   } finally {
     process.env.GOOGLE_CLIENT_ID = originalId;
     process.env.GOOGLE_CLIENT_SECRET = originalSec;
     globalThis.fetch = originalFetch;
   }
+});
+
+test('DASHBOARD_PASSWORD enables Basic auth on every route except /api/health', async () => {
+  process.env.DASHBOARD_PASSWORD = 'hunter2';
+  try {
+    assert.strictEqual((await fetch(`${baseUrl}/`)).status, 401);
+    assert.strictEqual((await fetch(`${baseUrl}/api/packages`)).status, 401);
+    assert.strictEqual((await fetch(`${baseUrl}/auth/google`, { redirect: 'manual' })).status, 401);
+
+    const wrong = 'Basic ' + Buffer.from('me:nope').toString('base64');
+    assert.strictEqual((await fetch(`${baseUrl}/`, { headers: { Authorization: wrong } })).status, 401);
+
+    const right = 'Basic ' + Buffer.from('me:hunter2').toString('base64');
+    assert.strictEqual((await fetch(`${baseUrl}/`, { headers: { Authorization: right } })).status, 200);
+
+    assert.strictEqual((await fetch(`${baseUrl}/api/health`)).status, 200);
+  } finally {
+    delete process.env.DASHBOARD_PASSWORD;
+  }
+});
+
+test('POST /api/packages/:id/status rejects unknown statuses', async () => {
+  const pkg = reconcilePackage({
+    threadId: 'th-bad-status',
+    messageId: 'msg-bad-status',
+    receivedAtIso: '2026-11-02T10:00:00.000Z',
+    shipment: { isShipping: true, trackingNumber: 'TEST654321', carrier: 'Carrier', status: 'shipped' },
+  });
+  const res = await fetch(`${baseUrl}/api/packages/${pkg.id}/status`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ status: 'teleported' }),
+  });
+  assert.strictEqual(res.status, 400);
+});
+
+test('GET /api/sync is not a sync trigger', async () => {
+  const res = await fetch(`${baseUrl}/api/sync`);
+  assert.strictEqual(res.status, 404);
 });

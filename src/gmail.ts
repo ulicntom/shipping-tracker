@@ -5,7 +5,8 @@ import type {
   OAuthTokens,
   ParsedEmail,
 } from './types.ts';
-import { getTokens, isEmailProcessed, markEmailProcessed, saveTokens, isValidTrackingNumber, isValidOrderId } from './db.ts';
+import { getTokens, isEmailProcessed, markEmailProcessed, saveTokens } from './db.ts';
+import { isValidTrackingNumber, isValidOrderId } from './rules.ts';
 
 /**
  * Validates and retrieves an active OAuth2 access token.

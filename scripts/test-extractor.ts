@@ -1,5 +1,5 @@
-import { extractWithRegex, extractBatchWithGemini, getCarrierTrackingUrl } from './extractor.ts';
-import type { ParsedEmail } from './types.ts';
+import { extractWithRegex, extractBatchWithGemini, getCarrierTrackingUrl } from '../src/extractor.ts';
+import type { ParsedEmail } from '../src/types.ts';
 
 const SAMPLE_EMAILS: ParsedEmail[] = [
   {

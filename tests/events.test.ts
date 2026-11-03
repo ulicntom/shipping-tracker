@@ -1,8 +1,8 @@
 import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert';
 import { initDb, closeDb, reconcilePackage, getAllPackages, updatePackageFromCarrier } from '../src/db.ts';
-import { extract17TrackUpdate, map17TrackStatus } from '../src/carrier.ts';
-import { renderEventCell } from '../src/server.ts';
+import { parseTrackItem, map17TrackStatus, trackState } from '../src/carrier.ts';
+import { renderEventCell } from '../src/views.ts';
 import type { PackageRecord, TrackingCheckpoint } from '../src/types.ts';
 
 beforeEach(() => {
@@ -16,9 +16,12 @@ afterEach(() => {
 test('map17TrackStatus correctly maps numeric enums and status strings', () => {
   assert.strictEqual(map17TrackStatus(40), 'delivered');
   assert.strictEqual(map17TrackStatus(30), 'out_for_delivery');
-  assert.strictEqual(map17TrackStatus(35), 'out_for_delivery');
+  // 35 is "Undelivered" (failed delivery attempt), 20 "Expired", 50 "Alert"
+  assert.strictEqual(map17TrackStatus(35), 'exception');
+  assert.strictEqual(map17TrackStatus(20), 'exception');
   assert.strictEqual(map17TrackStatus(50), 'exception');
   assert.strictEqual(map17TrackStatus(10), 'shipped');
+  assert.strictEqual(map17TrackStatus(0), 'shipped');
 
   assert.strictEqual(map17TrackStatus('Delivered'), 'delivered');
   assert.strictEqual(map17TrackStatus('Out for delivery'), 'out_for_delivery');
@@ -27,65 +30,71 @@ test('map17TrackStatus correctly maps numeric enums and status strings', () => {
   assert.strictEqual(map17TrackStatus('In transit'), 'shipped');
 });
 
-test('extract17TrackUpdate parses checkpoints, location, and metadata', () => {
-  const mock17TrackEntry = {
-    number: '1Z999AA10123456784',
-    track_info: {
-      latest_status: { status: 'Delivered' },
-      latest_event: {
-        description: 'Delivered to front door',
-        location: 'Prague, Czechia',
-        time_iso: '2026-10-24T15:30:00Z',
-      },
-      time_metrics: {
-        estimated_delivery_date: { from: '2026-10-24T18:00:00Z' },
-      },
-      tracking: {
-        providers: [
-          {
-            provider: { name: 'UPS' },
-            events: [
-              {
-                time_iso: '2026-10-24T15:30:00Z',
-                description: 'Delivered to front door',
-                location: 'Prague, Czechia',
-              },
-              {
-                time_iso: '2026-10-24T08:15:00Z',
-                description: 'Out for delivery',
-                location: 'Prague Hub',
-              },
-              {
-                time_iso: '2026-10-23T20:00:00Z',
-                description: 'Arrived at sorting facility',
-                location: 'Nuremberg, Germany',
-              },
-            ],
-          },
-        ],
-      },
-    },
-  };
+test('parseTrackItem parses a 17TRACK buyer-account list entry', () => {
+  const update = parseTrackItem({
+    FTrackInfoId: 'id-1',
+    FTrackNo: 'CE471904212DE',
+    FPackageState: 40,
+    FTrackStateType: 2,
+    FFirstCarrier: 3221,
+    FLastEvent: JSON.stringify({ z: 'Delivered to front door', a: '2026-10-24T15:30:00Z', c: 'Prague', d: 'Czechia' }),
+    FCheckpoints: [
+      { z: 'Out for delivery', a: '2026-10-24T08:15:00Z', c: 'Prague Hub' },
+      { z: 'Arrived at sorting facility', a: '2026-10-23T20:00:00Z', c: 'Nuremberg', d: 'Germany' },
+    ],
+  });
 
-  const update = extract17TrackUpdate(mock17TrackEntry);
-  assert.ok(update);
-  assert.strictEqual(update.trackingNumber, '1Z999AA10123456784');
-  assert.strictEqual(update.carrier, 'UPS');
+  assert.strictEqual(update.trackingNumber, 'CE471904212DE');
+  assert.strictEqual(update.carrier, 'Czech Post');
   assert.strictEqual(update.status, 'delivered');
   assert.strictEqual(update.latestLocation, 'Prague, Czechia');
   assert.strictEqual(update.lastEventText, 'Delivered to front door');
-  assert.strictEqual(update.lastEventTimeIso, '2026-10-24T15:30:00Z');
-  assert.strictEqual(update.estimatedDeliveryIso, '2026-10-24T18:00:00Z');
+  assert.strictEqual(update.lastEventTimeIso, '2026-10-24T15:30:00.000Z');
 
-  assert.ok(update.eventsJson);
-  const checkpoints: TrackingCheckpoint[] = JSON.parse(update.eventsJson);
+  const checkpoints: TrackingCheckpoint[] = JSON.parse(update.eventsJson!);
   assert.strictEqual(checkpoints.length, 3);
   assert.strictEqual(checkpoints[0].description, 'Delivered to front door');
   assert.strictEqual(checkpoints[1].description, 'Out for delivery');
   assert.strictEqual(checkpoints[2].location, 'Nuremberg, Germany');
 
-  // Should return null for malformed entry without track_info
-  assert.strictEqual(extract17TrackUpdate({ number: '123' }), null);
+  // Archived entries are delivered; malformed event JSON is ignored rather than throwing
+  const archived = parseTrackItem({ FTrackNo: 'X123456789', FPackageState: 10, FLastEvent: '{not json' }, { archived: true });
+  assert.strictEqual(archived.status, 'delivered');
+  assert.strictEqual(archived.lastEventText, undefined);
+});
+
+test('parseTrackItem reads the zoned event time, carrier codes and the timed-out flag', () => {
+  // Shape copied from a live GetTrackInfoList response
+  const update = parseTrackItem({
+    FTrackNo: 'LR296447985NL',
+    FPackageState: 10,
+    FTrackStateType: 2,
+    FFirstCarrier: 14044,
+    FSecondCarrier: 3221,
+    FLastEvent: JSON.stringify({
+      a: '2026-11-03 13:38',
+      z: 'Import customs clearance complete',
+      dd: { d: '2026-11-03', t: '13:38:42', tz: '+01:00' },
+    }),
+  });
+  assert.strictEqual(update.lastEventTimeIso, '2026-11-03T12:38:42.000Z');
+  assert.strictEqual(update.carrier, 'PostNL → Czech Post');
+  assert.strictEqual(update.status, 'shipped');
+
+  // Same carrier on both legs is shown once; unknown codes are dropped
+  assert.strictEqual(parseTrackItem({ FTrackNo: 'A1', FFirstCarrier: 190271, FSecondCarrier: 190271 }).carrier, 'Cainiao');
+  assert.strictEqual(parseTrackItem({ FTrackNo: 'A2', FFirstCarrier: 999999, FSecondCarrier: 0 }).carrier, undefined);
+
+  // Timed out (FTrackStateType 3) without delivery is an exception; a delivered one stays delivered
+  assert.strictEqual(parseTrackItem({ FTrackNo: 'A3', FPackageState: 10, FTrackStateType: 3 }).status, 'exception');
+  assert.strictEqual(parseTrackItem({ FTrackNo: 'A4', FPackageState: 40, FTrackStateType: 3 }).status, 'delivered');
+});
+
+test('trackState mirrors the 17TRACK web app: invalid, still searching, or tracked', () => {
+  assert.strictEqual(trackState({ FTrackNo: '4037624946', FTrackStateType: 0 }), 'invalid');
+  assert.strictEqual(trackState({ FTrackNo: 'LR296447985NL', FTrackStateType: 2 }), 'searching');
+  assert.strictEqual(trackState({ FTrackNo: 'CE471904212DE', FTrackStateType: 2, FPackageState: 0 }), 'tracked');
+  assert.strictEqual(trackState({ FTrackNo: 'YT2630200704530542', FTrackStateType: 2, FPackageState: 10 }), 'tracked');
 });
 
 test('renderEventCell renders empty placeholder, single event, and expandable details', () => {
@@ -144,7 +153,7 @@ test('renderEventCell renders empty placeholder, single event, and expandable de
   assert.ok(multiHtml.includes('class="cp-time"'));
 });
 
-test('updatePackageFromCarrier persists last_event_text, last_event_time_iso, and events_json', () => {
+test('updatePackageFromCarrier persists last event text, time, and checkpoint history', () => {
   // Insert initial package
   reconcilePackage({
     threadId: 'th-persist-1',
@@ -182,11 +191,8 @@ test('updatePackageFromCarrier persists last_event_text, last_event_time_iso, an
   assert.strictEqual(pkg.carrier, 'Cainiao');
   assert.strictEqual(pkg.latestLocation, 'Liege, BE');
   assert.strictEqual(pkg.lastEventText, 'Departed sorting hub');
-  assert.strictEqual(pkg.last_event_text, 'Departed sorting hub');
   assert.strictEqual(pkg.lastEventTimeIso, '2026-10-22T09:00:00Z');
-  assert.strictEqual(pkg.last_event_time_iso, '2026-10-22T09:00:00Z');
   assert.strictEqual(pkg.eventsJson, JSON.stringify(checkpoints));
-  assert.strictEqual(pkg.events_json, JSON.stringify(checkpoints));
 });
 
 test('updatePackageFromCarrier matches by alt_tracking_numbers', () => {

@@ -1,12 +1,20 @@
 export type PackageStatus = 'ordered' | 'shipped' | 'out_for_delivery' | 'delivered' | 'exception';
 
+/**
+ * Progress rank per status (higher = further along). An exception is a problem while in transit,
+ * so it ranks with `shipped` and never outranks `delivered`. Derived, never stored.
+ */
 export const STATUS_RANKS: Record<PackageStatus, number> = {
   ordered: 1,
   shipped: 2,
+  exception: 2,
   out_for_delivery: 3,
   delivered: 4,
-  exception: 5,
 };
+
+export function isPackageStatus(value: unknown): value is PackageStatus {
+  return typeof value === 'string' && Object.hasOwn(STATUS_RANKS, value);
+}
 
 export interface GmailHeader {
   name: string;
@@ -74,15 +82,11 @@ export interface PackageRecord {
   orderedAtIso?: string | null;
   updatedAtIso: string;
   estimatedDeliveryIso?: string | null;
-  trackerRegistered?: number;
-  isMisc?: number | boolean;
-  is_misc?: number;
+  trackerRegistered?: boolean;
+  isMisc?: boolean;
   lastEventText?: string | null;
   lastEventTimeIso?: string | null;
   eventsJson?: string | null;
-  last_event_text?: string | null;
-  last_event_time_iso?: string | null;
-  events_json?: string | null;
 }
 
 export interface CarrierWebhookUpdate {

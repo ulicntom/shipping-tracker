@@ -6,7 +6,6 @@ import {
   reconcilePackage,
   getAllPackages,
   getPackageById,
-  setPackageMisc,
   setPackageTrackingNumber,
   deletePackage,
 } from '../src/db.ts';
@@ -85,7 +84,7 @@ test('untracked orders are created as Misc and update description from email wit
   assert.strictEqual(upgraded.status, 'shipped');
 });
 
-test('server endpoints support misc toggle, tracking assignment, and delete', async () => {
+test('server endpoints support tracking assignment and delete', async () => {
   const pkg = reconcilePackage({
     threadId: 'th-misc-test',
     messageId: 'msg-misc-test',
@@ -112,17 +111,6 @@ test('server endpoints support misc toggle, tracking assignment, and delete', as
   const updated = getPackageById(pkg.id!);
   assert.strictEqual(updated?.isMisc, false);
   assert.strictEqual(updated?.trackingNumber, '1Z9999999999999999');
-
-  // POST /api/packages/:id/misc -> Toggle back to misc
-  const miscRes = await fetch(`${baseUrl}/api/packages/${pkg.id}/misc`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ isMisc: true }),
-  });
-  assert.strictEqual(miscRes.status, 200);
-
-  const toggled = getPackageById(pkg.id!);
-  assert.strictEqual(toggled?.isMisc, true);
 
   // DELETE /api/packages/:id -> Delete package
   const delRes = await fetch(`${baseUrl}/api/packages/${pkg.id}`, {

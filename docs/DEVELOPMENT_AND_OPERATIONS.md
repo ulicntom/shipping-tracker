@@ -1,123 +1,53 @@
-# Development & Operations Guide
+# Development & Operations
 
-## 1. Prerequisites
+## Prerequisites
 
-- **Node.js:** `>= 22.6.0` (tested on Node 22 and Node 26).
-- **TypeScript:** Built-in execution via Node's `--experimental-strip-types` flag. Zero runtime npm dependencies.
-- **Git:** Standard git workflow.
+Node.js `>= 22.6.0`. TypeScript runs directly via `--experimental-strip-types`. The only npm packages are `typescript` and `@types/node`, used for type-checking.
 
----
+## Environment variables
 
-## 2. Environment Variables
+Copy `.env.example` to `.env`.
 
-Create a `.env` file in the project root based on `.env.example`:
+| Variable | Required | Purpose |
+|---|:---:|---|
+| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | yes | Google OAuth client (Gmail read-only) |
+| `TOKEN_ENCRYPTION_KEY` | yes | 64 hex chars (`npm run gen-key`); encrypts OAuth tokens at rest |
+| `DASHBOARD_PASSWORD` | on any public host | enables HTTP Basic auth (any username) on everything except `/api/health` |
+| `GMAIL_REFRESH_TOKEN` | headless hosts | bootstraps Gmail access when the DB has no tokens (`npm run print-token`) |
+| `SEVENTEENTRACK_EMAIL`, `SEVENTEENTRACK_PASSWORD` | for live status | 17TRACK consumer account |
+| `GEMINI_API_KEY` | optional | Gemini extraction; without it, regex only |
+| `GEMINI_MODEL` | optional | default `gemini-3.5-flash` |
+| `EXTRACTION_MODE` | optional | `regex` forces regex even with a Gemini key (0 Gemini calls) |
+| `TRACKER_DB_PATH` | optional | default `./tracker.sqlite` |
+| `PORT` / `AUTH_PORT` | optional | dashboard port / `npm run auth` callback port (both default 3000) |
 
-| Variable | Required | Default | Purpose |
-|---|:---:|---|---|
-| `GOOGLE_CLIENT_ID` | Yes | — | Google Cloud OAuth2 Client ID |
-| `GOOGLE_CLIENT_SECRET` | Yes | — | Google Cloud OAuth2 Client Secret |
-| `TOKEN_ENCRYPTION_KEY` | Yes | — | 32-byte hex key for AES-256-GCM token encryption at rest |
-| `GMAIL_REFRESH_TOKEN` | Optional | — | Pre-configured refresh token for headless/cloud servers |
-| `SEVENTEENTRACK_EMAIL` | Optional | — | 17TRACK account login email |
-| `SEVENTEENTRACK_PASSWORD` | Optional | — | 17TRACK account login password |
-| `GEMINI_API_KEY` | Optional | — | Google Gemini API key for structured LLM email extraction |
-| `EXTRACTION_MODE` | Optional | `''` | Set to `'regex'` to force deterministic regex parser and bypass Gemini (0 RPM consumed) |
-| `TRACKER_DB_PATH` | Optional | `./tracker.sqlite` | File path for SQLite database (or `:memory:`) |
-| `PORT` | Optional | `3000` | Port for the HTTP server |
+## Workflows
 
----
-
-## 3. Common Workflows
-
-### Running Tests
-Execute the native Node.js test runner:
-```bash
-npm test
-```
-All tests use in-memory SQLite (`:memory:`) or mocked HTTP servers and do not touch external APIs.
-
-### Verifying TypeScript Types
-```bash
-npm run typecheck
-```
-
-### Building the Project
-Transpiles TypeScript to `dist/`:
-```bash
-npm run build
-```
-
-### Starting the Server
-Starts the web dashboard and sets up the 30-minute background sync cron:
-```bash
-npm start
-```
-Open [http://localhost:3000](http://localhost:3000) to view the tracker.
-
-### Running One-Shot Sync Pipeline
-Manually executes a single Gmail ingestion and 17TRACK carrier sync without starting the web server:
-```bash
-npm run sync
-```
-
-### Forcing Offline / Quota-Saver Sync
-To run the sync pipeline while guaranteeing zero Gemini API calls:
-```bash
-EXTRACTION_MODE=regex npm run sync
-```
-
-### Reverting Package Status
-If a package was mistakenly marked delivered:
-```bash
-npm run revert <package-id> [shipped|out_for_delivery|ordered]
-```
-Example:
-```bash
-npm run revert 1 shipped
-```
-
-### Inspecting Local Database In-Place
-You can query the SQLite database without installing external tools:
-```bash
-node -e "
-const { DatabaseSync } = require('node:sqlite');
-const db = new DatabaseSync('tracker.sqlite');
-console.table(db.prepare('SELECT id, merchant, tracking_number, status, is_misc FROM packages').all());
-"
-```
-
----
-
-## 4. Render Deployment
-
-The service is pre-configured for deployment on [Render](https://render.com) via [`render.yaml`](file:///home/tomas/Projects/shipping-tracker/render.yaml).
-
-### Build & Start Settings
-- **Runtime:** `Node`
-- **Build Command:** `npm install && npm run build`
-- **Start Command:** `npm start`
-- **Health Check Path:** `/api/health`
-
-### Ephemeral Storage & 17TRACK Rehydration
-Render's free tier uses ephemeral disks (the SQLite file resets on redeployment). The tracker automatically handles this:
-1. `GMAIL_REFRESH_TOKEN` environment variable provides permanent headless Gmail access.
-2. On cold start, [`rehydrateFrom17Track()`](file:///home/tomas/Projects/shipping-tracker/src/carrier.ts) restores all previously registered packages, remarks, and statuses from your 17TRACK account back into SQLite.
-3. Gmail ingestion resumes processing without losing historical tracking records.
-
----
-
-## 5. Troubleshooting
-
-### Browser Buttons Not Responding
-- Verify that client-side scripts are free of unescaped line breaks. Run `npm test` to trigger the automated `node:vm` script parser test.
-
-### Gemini API 503 or Rate Limits (429)
-- If you hit Gemini RPM limits during redeployments or email processing, set `EXTRACTION_MODE=regex` in Render environment variables. This switches extraction entirely to deterministic regex rules with zero API calls.
-
-### Gmail Refresh Token Expired or Invalid
-- Run the local authorization flow to obtain a fresh token:
+- **Tests**: `npm test`. All tests use in-memory SQLite and mocked `fetch`; none reach Gmail, Gemini or 17TRACK.
+- **Types**: `npm run typecheck`.
+- **Local run**: `npm run auth` once, then `npm start` and open http://localhost:3000.
+- **One-shot sync**: `npm run sync` (add `EXTRACTION_MODE=regex` to spend no Gemini quota).
+- **See what extraction would produce**: `npm run extract:month` (last 30 days of Gmail, no package writes) or `npm run test:extract` (built-in samples).
+- **Fix a wrong "delivered"**: the dashboard's ↩ Revert button, or `npm run revert <id> [shipped|out_for_delivery|ordered]`.
+- **Duplicate rows from older versions**: back up `tracker.sqlite`, then `npm run dedupe`.
+- **Inspect the DB**:
   ```bash
-  npm run auth
+  node -e "const { DatabaseSync } = require('node:sqlite'); console.table(new DatabaseSync('tracker.sqlite').prepare('SELECT id, merchant, tracking_number, status, is_misc FROM packages').all())"
   ```
-- Or click **Connect Gmail** in the web dashboard header.
-- Export the fresh token with `npm run print-token` and update `GMAIL_REFRESH_TOKEN` in your environment.
+
+## Render deployment
+
+`render.yaml` defines a free-tier web service: build `npm install && npm run build`, start `npm start`, health check `/api/health`.
+
+- **Set `DASHBOARD_PASSWORD`.** Without it, anyone with the URL can see and delete packages, trigger syncs, and replace the connected Gmail account.
+- **The disk is ephemeral.** The SQLite file is lost on every deploy or restart. `GMAIL_REFRESH_TOKEN` restores Gmail access, and `rehydrateFrom17Track()` rebuilds the packages from your 17TRACK account. Misc orders (which aren't in 17TRACK) come back as the 30-day Gmail lookback reprocesses their emails.
+- **Free instances sleep when idle.** To keep the 30-minute sync running, point an uptime monitor at `GET /api/health`. `GET /api/sync` no longer exists; syncs are `POST`-only and need the password.
+
+`scripts/shipping-tracker.service` is a systemd unit for running on your own machine or a VPS instead.
+
+## Troubleshooting
+
+- **Dashboard buttons do nothing**: the inline client script failed to parse. `npm test` checks it with `node:vm`.
+- **Gemini 429/503**: set `EXTRACTION_MODE=regex` until quota recovers.
+- **Gmail token expired or revoked**: run `npm run auth` locally (or use Connect Gmail on the dashboard), then update `GMAIL_REFRESH_TOKEN` on the host from `npm run print-token`.
+- **17TRACK statuses stop updating**: the buyer API is unofficial; see `docs/17TRACK_INTEGRATION.md`.

@@ -4,8 +4,7 @@ import {
   initDb,
   closeDb,
   reconcilePackage,
-  getUnregisteredPackages,
-  getActiveTrackedPackages,
+  getTrackedPackages,
   markPackageRegistered,
   updatePackageFromCarrier,
   getPackageById,
@@ -19,7 +18,7 @@ afterEach(() => {
   closeDb();
 });
 
-test('getUnregisteredPackages and markPackageRegistered track registration state', () => {
+test('getTrackedPackages lists only tracked packages and markPackageRegistered flags them', () => {
   // Package without tracking number (ordered only)
   reconcilePackage({
     threadId: 'th-1',
@@ -41,19 +40,14 @@ test('getUnregisteredPackages and markPackageRegistered track registration state
     },
   });
 
-  const unregistered = getUnregisteredPackages();
-  assert.strictEqual(unregistered.length, 1);
-  assert.strictEqual(unregistered[0].tracking_number, '1Z9999999999999999');
-  assert.strictEqual(unregistered[0].carrier, 'UPS');
+  const tracked = getTrackedPackages();
+  assert.strictEqual(tracked.length, 1);
+  assert.strictEqual(tracked[0].trackingNumber, '1Z9999999999999999');
+  assert.strictEqual(tracked[0].carrier, 'UPS');
+  assert.strictEqual(tracked[0].trackerRegistered, false);
 
   markPackageRegistered('1Z9999999999999999');
-
-  const afterReg = getUnregisteredPackages();
-  assert.strictEqual(afterReg.length, 0);
-
-  const active = getActiveTrackedPackages();
-  assert.strictEqual(active.length, 1);
-  assert.strictEqual(active[0].tracking_number, '1Z9999999999999999');
+  assert.strictEqual(getPackageById(pkg2.id!)!.trackerRegistered, true);
 });
 
 test('updatePackageFromCarrier updates package location, status, and delivery estimate', () => {

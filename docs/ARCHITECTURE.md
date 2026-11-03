@@ -1,88 +1,83 @@
-# System Architecture
-
-## Overview
-
-The **Shipping Tracker** is a zero-dependency TypeScript service that runs on Node.js 22+. It automatically discovers online orders and shipments from Gmail, extracts tracking details using Gemini 2.5 or regex fallbacks, tracks live transit progress via a 17TRACK consumer buyer account, and presents a clean, responsive web dashboard.
+# Architecture & Data Model
 
 ```mermaid
-flowchart TD
-    subgraph Ingestion ["1. Gmail Ingestion"]
-        G[Gmail API] -->|Query: shipped/tracking/zásilka| F[fetchUnreadShippingEmails]
-        F -->|MIME decode & clean HTML| E[Extracted Emails]
-    end
-
-    subgraph Extraction ["2. Data Extraction"]
-        E -->|Check GEMINI_API_KEY & EXTRACTION_MODE| Decision{Mode?}
-        Decision -->|Gemini Active| GM[Batch Gemini 2.5 Flash]
-        Decision -->|Regex / Quota Saver| RX[Deterministic Regex Rules]
-        GM -->|Structured JSON| P[Shipment Records]
-        RX -->|Structured JSON| P
-    end
-
-    subgraph Reconciliation ["3. SQLite Reconciliation"]
-        P --> R[reconcilePackage]
-        R -->|Has tracking?| Active[Active Packages Table]
-        R -->|No tracking / Pickup note| Misc[Misc / Manual Orders Table]
-    end
-
-    subgraph CarrierSync ["4. 17TRACK Live Sync"]
-        Active -->|syncCarrierStatuses| API17[17TRACK Buyer OrderApi]
-        API17 -->|In Transit / Checkpoints| Active
-        API17 -->|Delivered| Del[Delivered Packages]
-        API17 -->|Unknown Carrier / Unregistered| Misc
-    end
-
-    subgraph UI ["5. Web Dashboard"]
-        Active --> UIWeb[Dashboard: Active Shipments]
-        Misc --> UIWeb[Dashboard: Misc / Manual Orders]
-        Del --> UIWeb[Dashboard: Delivered Shipments]
-    end
+flowchart LR
+    G[Gmail search<br/>gmail.ts] --> X{Gemini key and<br/>EXTRACTION_MODE != regex?}
+    X -->|yes| GM[Gemini batch<br/>extractor.ts]
+    X -->|no| RX[Regex<br/>extractor.ts]
+    GM -->|not shipping| SKIP[skip email]
+    GM -->|no answer / error| RX
+    GM --> R[reconcilePackage<br/>db.ts]
+    RX --> R
+    R --> DB[(SQLite)]
+    DB --> C[17TRACK sync<br/>carrier.ts]
+    C --> DB
+    DB --> UI[Dashboard<br/>server.ts + views.ts]
 ```
 
----
+The sync runs at startup, every 30 minutes, after a web Gmail login, and on demand (`POST /api/sync`, `npm run sync`). A flag stops two syncs from running at once.
 
-## Data Flow & Pipeline Stages
+## Extraction
 
-### Stage 1: Ingestion (`src/gmail.ts`)
-- **Query:** Ingests unread/unprocessed shipping emails matching standard keywords (English and Czech: `shipped`, `tracking`, `zásilka`, `balík`, `odesláno`, `doručení`).
-- **Sanitization:** Cleans HTML bodies, strips scripts, styles, SVGs, and collapses whitespace to fit within extraction context limits without losing order identifiers or tracking links.
-- **De-duplication:** Tracks processed email IDs in the `processed_emails` SQLite table so each email is ingested only once.
+- **Gemini** (`extractBatchWithGemini`): 5 emails per request with a JSON response schema. Calls are paced at least 4.2 s apart (free tier: 15 RPM), and 429/5xx responses get up to 3 retries that honour `Retry-After`. The model comes from `GEMINI_MODEL` (default `gemini-3.5-flash`).
+- **Regex** (`extractShipmentsWithRegex`) covers UPS, YunExpress, Amazon TBA, Packeta, Česká pošta/Balíkovna, Cainiao, UPU S10, USPS, FedEx, DHL, PPL, DPD and GLS. It also handles tracking/order IDs in courier links and multi-package digests.
+- Both paths drop placeholder identifiers (`N/A`, `Number`, …), and both set status from the tracking number: `shipped` if there is one, `ordered` if not. Emails never decide delivery.
 
-### Stage 2: Dual-Mode Extraction (`src/extractor.ts`)
-1. **Google Gemini Mode:**
-   - Emails are chunked and submitted to `gemini-2.5-flash` with a strict JSON schema.
-   - Extracts: `isShipping`, `carrier`, `trackingNumber`, `orderId`, `merchant`, `itemSummary`, `orderedAtIso`, `estimatedDeliveryIso`, and `lastEventText`.
-   - Built-in exponential backoff for HTTP 429/503 rate limits.
-2. **Deterministic Regex Mode (`EXTRACTION_MODE=regex`):**
-   - Fallback when Gemini is unavailable, unconfigured, or when offline mode is selected to conserve API quota.
-   - Supports major international carriers (DHL, FedEx, UPS, DPD, GLS, YunExpress, PostNL) and Czech regional logistics (Zásilkovna, Balíkovna, Česká pošta, AlzaBox).
-   - Deep URL identifier parser extracts tracking numbers directly from courier dispatch links (AliExpress `global.cainiao.com`, Uniqlo `tracking.europe.arvato.com`).
+## Reconciliation
 
-### Stage 3: Reconciliation Engine (`src/db.ts`)
-- Implements strict 1-to-1 package identity to prevent disparate orders from cross-contaminating.
-- **Identity Matching Priority:**
-  1. Exact `tracking_number` match.
-  2. Same `merchant` + non-null `order_id` match.
-  3. Same `thread_id` only if neither tracking nor order ID has been allocated.
-- **Misc Orders (`is_misc = 1`):** Untracked items (pickup notices, AlzaBox deliveries, Lítačka cards) are routed to a dedicated section. Subsequent emails update the description text without altering status.
+`reconcilePackage` applies one extracted shipment. See the identity rules in `CLAUDE.md`.
 
-### Stage 4: Live Carrier Sync (`src/carrier.ts`)
-- Interacts directly with the 17TRACK consumer buyer portal API (`/buyer/orderApi/v1/order/...`).
-- Logs in securely via RSA PKCS#1 v1.5 encryption and caches session cookies in memory.
-- **Registration:** Automatically submits unregistered active tracking numbers.
-- **Remarks:** Applies human-readable tags on 17TRACK (e.g. `[AliExpress] Baseus 100W Fast Charger`).
-- **Live Statuses:** Fetches checkpoint descriptions, location, and maps 17TRACK numeric status codes (`FPackageState: 10` $\rightarrow$ `shipped`, `30` $\rightarrow$ `out_for_delivery`, `40` $\rightarrow$ `delivered`).
-- **Cold-Start Rehydration:** On fresh deployments or new containers, pulls all active tracking numbers and remarks from 17TRACK back into SQLite.
+| Email has… | Matching package found | Result |
+|---|---|---|
+| tracking number already known | by tracking | fill missing order/merchant/carrier, keep the longer item summary, absorb an untracked duplicate of the same order |
+| new tracking number | by order or thread | attach it; the previous code moves to `alt_tracking_numbers`; Misc orders are promoted to Active |
+| new tracking number | none | new Active package, `shipped` |
+| no tracking number | by order or thread | update note (`last_event_text`) and location; status unchanged |
+| no tracking number | none | new Misc order, `ordered` (skipped when there is neither an order ID nor a merchant) |
 
-### Stage 5: Web Dashboard & Controls (`src/server.ts`)
-- Server-rendered HTML dashboard split into three clean sections:
-  1. **Active Shipments:** Carrier, tracking number, expandable checkpoint timeline, and location.
-  2. **Misc / Manual Orders:** Merchant, pickup details, AlzaBox PINs, action buttons (`Delivered`, `+ Track`, `✕ Delete`).
-  3. **Delivered Shipments:** Archival records with `↩ Revert` support.
-- REST endpoints for manual overrides:
-  - `POST /api/sync`: Trigger immediate Gmail and carrier sync.
-  - `POST /api/sync-17track`: Trigger 17TRACK cloud import and status poll.
-  - `POST /api/packages/:id/status`: Update status (e.g., mark delivered or revert).
-  - `POST /api/packages/:id/tracking`: Attach carrier code to a Misc order and promote it to Active.
-  - `POST /api/packages/:id/misc`: Toggle package between Active and Misc.
-  - `DELETE /api/packages/:id`: Remove package permanently.
+`deduplicateExistingPackages` (`npm run dedupe`) applies the same rules to the whole table, to repair rows created by older versions. It is not part of the regular sync.
+
+## SQLite schema
+
+The file is `TRACKER_DB_PATH` (default `./tracker.sqlite`), opened in WAL mode with mode 0600. `initDb()` creates the tables and adds any missing columns, so older databases upgrade in place.
+
+### `packages`
+
+| Column | Notes |
+|---|---|
+| `id` | autoincrement |
+| `thread_id`, `last_gmail_message_id` | Gmail thread and the latest message that touched the row |
+| `order_id` | merchant order reference |
+| `tracking_number` | unique when non-empty |
+| `alt_tracking_numbers` | JSON array of earlier codes (carrier handovers) |
+| `carrier`, `merchant`, `item_summary` | |
+| `status` | `ordered`, `shipped`, `out_for_delivery`, `delivered` or `exception` |
+| `latest_location`, `last_event_text`, `last_event_time_iso` | latest carrier event; for Misc orders, `last_event_text` is the email note (pickup PIN, …) |
+| `events_json` | JSON array of `{ timeIso, description, location }` checkpoints |
+| `ordered_at_iso`, `updated_at_iso`, `estimated_delivery_iso` | ISO-8601 |
+| `tracker_registered` | 0/1: already added to the 17TRACK account |
+| `is_misc` | 0/1: Misc/manual order |
+
+### `processed_emails`
+
+`gmail_message_id` (PK), `received_at_iso`, `is_shipping`. Each email is extracted only once.
+
+### `auth_tokens`
+
+A single row (`id = 1`) with `encrypted_payload` (AES-256-GCM `iv:tag:ciphertext` of `{ accessToken, refreshToken }`) and `expires_at_ms`. When the table is empty, `GMAIL_REFRESH_TOKEN` is used to bootstrap.
+
+## HTTP API
+
+Every route except `/api/health` requires Basic auth when `DASHBOARD_PASSWORD` is set.
+
+| Route | Purpose |
+|---|---|
+| `GET /` | dashboard |
+| `GET /api/health` | health check (use this for uptime pings) |
+| `GET /api/packages` | all packages as JSON |
+| `POST /api/packages/:id/status` | `{ status }`: Mark Delivered / Revert |
+| `POST /api/packages/:id/tracking` | `{ trackingNumber }`: assign a code, promote Misc to Active |
+| `DELETE /api/packages/:id` | delete |
+| `POST /api/sync` | run the sync now |
+| `POST /api/sync-17track` | push packages and remarks to 17TRACK (`importDbPackagesTo17Track`) |
+| `GET /auth/google`, `GET /oauth2callback` | web Gmail login (one-time `state`) |

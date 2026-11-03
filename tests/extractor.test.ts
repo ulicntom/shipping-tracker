@@ -3,9 +3,6 @@ import assert from 'node:assert';
 import {
   extractWithRegex,
   extractShipmentsWithRegex,
-  extractShipments,
-  extractWithGemini,
-  extractShipment,
   extractBatchWithGemini,
   getCarrierTrackingUrl,
 } from '../src/extractor.ts';
@@ -74,7 +71,7 @@ test('extractWithRegex extracts Amazon Order ID and TBA tracking', () => {
   assert.strictEqual(extracted.lastEventText, 'Doručuje se');
 });
 
-test('extractWithGemini calls API with structured schema and parses response', async () => {
+test('extractBatchWithGemini sends structured schema and normalizes the parsed response', async () => {
   let capturedUrl = '';
   let capturedBody = '';
 
@@ -89,16 +86,23 @@ test('extractWithGemini calls API with structured schema and parses response', a
             content: {
               parts: [
                 {
-                  text: JSON.stringify({
-                    isShipping: true,
-                    orderId: 'APPLE-9988',
-                    trackingNumber: '1Z8888888888888888',
-                    carrier: 'UPS',
-                    merchant: 'Apple',
-                    itemSummary: 'iPhone 16 Pro Max 256GB Desert Titanium',
-                    status: 'shipped',
-                    latestLocation: 'Louisville, KY',
-                  }),
+                  text: JSON.stringify([
+                    {
+                      gmailMessageId: 'msg-gemini',
+                      isShipping: true,
+                      shipments: [
+                        {
+                          orderId: 'APPLE-9988',
+                          trackingNumber: ' 1Z8888888888888888 ',
+                          carrier: 'UPS',
+                          merchant: 'Apple',
+                          itemSummary: 'iPhone 16 Pro Max 256GB Desert Titanium',
+                          status: 'delivered',
+                          latestLocation: 'Louisville, KY',
+                        },
+                      ],
+                    },
+                  ]),
                 },
               ],
             },
@@ -118,32 +122,17 @@ test('extractWithGemini calls API with structured schema and parses response', a
     cleanBody: 'Your iPhone has left our facility via UPS.',
   };
 
-  const result = await extractWithGemini(email, 'test-gemini-key');
+  const results = await extractBatchWithGemini([email], 'test-gemini-key');
+  const result = results.get('msg-gemini')!.shipments[0];
 
   assert.ok(capturedUrl.includes('key=test-gemini-key'));
   assert.ok(capturedBody.includes('responseSchema'));
+  assert.strictEqual(result.status, 'shipped', 'emails never decide delivery');
   assert.strictEqual(result.trackingNumber, '1Z8888888888888888');
   assert.strictEqual(result.carrier, 'UPS');
   assert.strictEqual(result.merchant, 'Apple');
   assert.strictEqual(result.itemSummary, 'iPhone 16 Pro Max 256GB Desert Titanium');
   assert.strictEqual(result.latestLocation, 'Louisville, KY');
-});
-
-test('extractShipment falls back to regex when GEMINI_API_KEY is not set', async () => {
-  delete process.env.GEMINI_API_KEY;
-
-  const email: ParsedEmail = {
-    gmailMessageId: 'msg-fallback',
-    threadId: 'th-fallback',
-    subject: 'Order Dispatched: 1Z12345E0205271688',
-    sender: 'support@ebay.com',
-    receivedAtIso: '2026-11-02T10:00:00.000Z',
-    cleanBody: 'Shipped with UPS tracking 1Z12345E0205271688',
-  };
-
-  const result = await extractShipment(email);
-  assert.strictEqual(result.trackingNumber, '1Z12345E0205271688');
-  assert.strictEqual(result.carrier, 'UPS');
 });
 
 test('extractWithRegex identifies European and Czech carriers', () => {

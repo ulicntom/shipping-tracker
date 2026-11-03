@@ -1,19 +1,37 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { BatchExtractionResult, ExtractedShipment, PackageStatus, ParsedEmail } from './types.ts';
-import { isValidTrackingNumber, isValidOrderId } from './db.ts';
+import { isValidTrackingNumber, isValidOrderId } from './rules.ts';
 
+const GEMINI_BATCH_SIZE = 5;
+const GEMINI_MAX_RETRIES = 3;
 const MIN_GEMINI_INTERVAL_MS = 4_200;
 let lastGeminiCallMs = 0;
 
 /**
- * Ensures at least `minDelayMs` has passed between Gemini API calls to stay within free-tier rate limits (15 RPM).
+ * Ensures at least MIN_GEMINI_INTERVAL_MS between Gemini calls to stay within free-tier limits (15 RPM).
  */
-async function paceGeminiRequest(minDelayMs: number = MIN_GEMINI_INTERVAL_MS): Promise<void> {
+async function paceGeminiRequest(): Promise<void> {
   const elapsed = Date.now() - lastGeminiCallMs;
-  if (elapsed < minDelayMs) {
-    await sleep(minDelayMs - elapsed);
+  if (elapsed < MIN_GEMINI_INTERVAL_MS) {
+    await sleep(MIN_GEMINI_INTERVAL_MS - elapsed);
   }
   lastGeminiCallMs = Date.now();
+}
+
+/** Drops placeholder identifiers and derives status: emails never decide delivery, 17TRACK does. */
+function cleanIdentifiers(
+  trackingNumber?: string | null,
+  orderId?: string | null
+): { trackingNumber: string | null; orderId: string | null; status: PackageStatus } {
+  let t = trackingNumber?.trim() || null;
+  const o = orderId?.trim() && isValidOrderId(orderId) ? orderId.trim() : null;
+  if (!isValidTrackingNumber(t)) t = null;
+  if (t && o && t === o) t = null;
+  return { trackingNumber: t, orderId: o, status: t ? 'shipped' : 'ordered' };
+}
+
+function trimOrNull(v?: string | null): string | null {
+  return v?.trim() ? v.trim() : null;
 }
 
 const BATCH_SYSTEM_INSTRUCTION = `You extract physical parcel tracking data from emails.
@@ -57,8 +75,37 @@ const BATCH_RESPONSE_SCHEMA = {
   },
 };
 
+async function callGemini(endpoint: string, requestBody: unknown): Promise<BatchExtractionResult[]> {
+  for (let attempt = 0; ; attempt++) {
+    await paceGeminiRequest();
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(requestBody),
+      signal: AbortSignal.timeout(60_000),
+    });
+
+    if (res.ok) {
+      const data = (await res.json()) as {
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+      };
+      return JSON.parse(data?.candidates?.[0]?.content?.parts?.[0]?.text ?? '[]') as BatchExtractionResult[];
+    }
+
+    if ((res.status === 429 || res.status >= 500) && attempt < GEMINI_MAX_RETRIES) {
+      const retryHeader = Number(res.headers.get('retry-after'));
+      const waitMs = retryHeader > 0 ? retryHeader * 1000 : Math.pow(2, attempt + 1) * 2000;
+      await sleep(waitMs);
+      continue;
+    }
+
+    throw new Error(`Gemini API error (HTTP ${res.status}): ${await res.text()}`);
+  }
+}
+
 /**
- * Batched Gemini extraction: sends up to 10 emails in a single request with Retry-After backoff.
+ * Batched Gemini extraction: sends GEMINI_BATCH_SIZE emails per request, with pacing and 429/5xx backoff.
+ * Returns one result per email that Gemini answered for, keyed by Gmail message ID.
  */
 export async function extractBatchWithGemini(
   emails: ParsedEmail[],
@@ -69,225 +116,57 @@ export async function extractBatchWithGemini(
   }
 
   const results = new Map<string, BatchExtractionResult>();
-  const batchSize = 5;
   const model = process.env.GEMINI_MODEL ?? 'gemini-3.5-flash';
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
 
-  for (let i = 0; i < emails.length; i += batchSize) {
-    const chunk = emails.slice(i, i + batchSize);
-    const promptPayload = chunk.map((e) => ({
-      gmailMessageId: e.gmailMessageId,
-      sender: e.sender,
-      subject: e.subject,
-      receivedAtIso: e.receivedAtIso,
-      body: e.cleanBody,
-    }));
-
-    const requestBody = {
+  for (let i = 0; i < emails.length; i += GEMINI_BATCH_SIZE) {
+    const chunk = emails.slice(i, i + GEMINI_BATCH_SIZE);
+    const parsedChunk = await callGemini(endpoint, {
       systemInstruction: { parts: [{ text: BATCH_SYSTEM_INSTRUCTION }] },
-      contents: [{ role: 'user', parts: [{ text: JSON.stringify(promptPayload) }] }],
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            {
+              text: JSON.stringify(
+                chunk.map((e) => ({
+                  gmailMessageId: e.gmailMessageId,
+                  sender: e.sender,
+                  subject: e.subject,
+                  receivedAtIso: e.receivedAtIso,
+                  body: e.cleanBody,
+                }))
+              ),
+            },
+          ],
+        },
+      ],
       generationConfig: {
         temperature: 0,
         responseMimeType: 'application/json',
         responseSchema: BATCH_RESPONSE_SCHEMA,
       },
-    };
-
-    let parsedChunk: BatchExtractionResult[] = [];
-    for (let attempt = 0; attempt <= 3; attempt++) {
-      const elapsed = Date.now() - lastGeminiCallMs;
-      if (elapsed < MIN_GEMINI_INTERVAL_MS) {
-        await sleep(MIN_GEMINI_INTERVAL_MS - elapsed);
-      }
-      lastGeminiCallMs = Date.now();
-
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(requestBody),
-        signal: AbortSignal.timeout(60_000),
-      });
-
-      if (res.ok) {
-        const data = (await res.json()) as {
-          candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-        };
-        const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text ?? '[]';
-        parsedChunk = JSON.parse(rawText) as BatchExtractionResult[];
-        break;
-      }
-
-      if (res.status === 429 || res.status >= 500) {
-        if (attempt === 3) {
-          throw new Error(`Gemini API HTTP ${res.status} after 3 retries`);
-        }
-        const retryHeader = Number(res.headers.get('retry-after'));
-        const waitMs =
-          !Number.isNaN(retryHeader) && retryHeader > 0
-            ? retryHeader * 1000
-            : Math.pow(2, attempt + 1) * 2000;
-        await sleep(waitMs);
-        continue;
-      }
-
-      const errBody = await res.text();
-      throw new Error(`Gemini API non-retryable error (${res.status}): ${errBody}`);
-    }
+    });
 
     for (const item of parsedChunk) {
-      const normalizedShipments: ExtractedShipment[] = (item.shipments || []).map((s) => {
-        let t = s.trackingNumber?.trim() || null;
-        let o = s.orderId?.trim() || null;
-        if (!isValidTrackingNumber(t)) t = null;
-        if (!isValidOrderId(o)) o = null;
-        if (t && o && t === o) t = null;
-        return {
-          isShipping: Boolean(item.isShipping),
-          orderId: o,
-          trackingNumber: t,
-          carrier: s.carrier?.trim() ? s.carrier.trim() : null,
-          merchant: s.merchant?.trim() ? s.merchant.trim() : null,
-          itemSummary: s.itemSummary?.trim() ? s.itemSummary.trim() : null,
-          status: t ? 'shipped' : 'ordered',
-          latestLocation: s.latestLocation?.trim() ? s.latestLocation.trim() : null,
-          lastEventText: s.lastEventText?.trim() ? s.lastEventText.trim() : null,
-        };
-      });
-
+      const isShipping = Boolean(item.isShipping);
       results.set(item.gmailMessageId, {
         gmailMessageId: item.gmailMessageId,
-        isShipping: Boolean(item.isShipping),
-        shipments: normalizedShipments,
+        isShipping,
+        shipments: (item.shipments || []).map((s) => ({
+          isShipping,
+          ...cleanIdentifiers(s.trackingNumber, s.orderId),
+          carrier: trimOrNull(s.carrier),
+          merchant: trimOrNull(s.merchant),
+          itemSummary: trimOrNull(s.itemSummary),
+          latestLocation: trimOrNull(s.latestLocation),
+          lastEventText: trimOrNull(s.lastEventText),
+        })),
       });
     }
   }
 
   return results;
-}
-
-/**
- * Extracts structured shipping data from an email using Google Gemini 2.0/2.5 Flash with native responseSchema.
- */
-export async function extractWithGemini(
-  email: ParsedEmail,
-  apiKey: string
-): Promise<ExtractedShipment> {
-  await paceGeminiRequest(MIN_GEMINI_INTERVAL_MS);
-
-  const model = process.env.GEMINI_MODEL ?? 'gemini-3.5-flash';
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
-
-  const prompt = `Analyze this email and extract parcel delivery and order information.
-Email Subject: ${email.subject}
-Email Sender: ${email.sender}
-Email Body:
-${email.cleanBody}`;
-
-  const response = await fetch(endpoint, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      contents: [
-        {
-          parts: [{ text: prompt }],
-        },
-      ],
-      generationConfig: {
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: 'OBJECT',
-          properties: {
-            isShipping: {
-              type: 'BOOLEAN',
-              description: 'True if this email is an order confirmation, package dispatch, or shipping delivery notification.',
-            },
-            orderId: {
-              type: 'STRING',
-              description: 'The retailer order number or purchase ID (e.g. 112-1234567-1234567 or ORDER-8899), or empty string if not found.',
-            },
-            trackingNumber: {
-              type: 'STRING',
-              description: 'The parcel tracking number or courier waybill code, or empty string if not yet provided.',
-            },
-            carrier: {
-              type: 'STRING',
-              description: 'The shipping carrier name (e.g. UPS, FedEx, USPS, DHL, Amazon Logistics, DPD, Royal Mail), or empty string.',
-            },
-            merchant: {
-              type: 'STRING',
-              description: 'The store or seller name (e.g. Amazon, Apple, eBay, AliExpress, Best Buy), or empty string.',
-            },
-            itemSummary: {
-              type: 'STRING',
-              description: 'Concise summary of physical items ordered (e.g. "Wireless Gaming Mouse", "2x Black T-Shirts"), or empty string.',
-            },
-            status: {
-              type: 'STRING',
-              enum: ['ordered', 'shipped', 'out_for_delivery', 'delivered', 'exception'],
-              description: 'Current delivery status implied by this specific email.',
-            },
-            latestLocation: {
-              type: 'STRING',
-              description: 'City/facility or transit location mentioned, or empty string.',
-            },
-            lastEventText: {
-              type: 'STRING',
-              description: 'Specific status action from the email, such as "Dispatched from sorting center", "Handed over to courier", or "Ready for pickup at AlzaBox", or empty string.',
-            },
-          },
-          required: ['isShipping', 'status'],
-        },
-      },
-    }),
-  });
-
-  if (!response.ok) {
-    const errorText = await response.text();
-    throw new Error(`Gemini API error (${response.status} ${response.statusText}): ${errorText}`);
-  }
-
-  const json = (await response.json()) as {
-    candidates?: Array<{
-      content?: {
-        parts?: Array<{ text?: string }>;
-      };
-    }>;
-  };
-
-  const rawOutput = json.candidates?.[0]?.content?.parts?.[0]?.text;
-  if (!rawOutput) {
-    throw new Error('Gemini API returned an empty response.');
-  }
-
-  const parsed = JSON.parse(rawOutput) as {
-    isShipping: boolean;
-    orderId?: string;
-    trackingNumber?: string;
-    carrier?: string;
-    merchant?: string;
-    itemSummary?: string;
-    status: PackageStatus;
-    latestLocation?: string;
-    lastEventText?: string;
-  };
-
-  let t = parsed.trackingNumber ? parsed.trackingNumber.trim() : null;
-  let o = parsed.orderId ? parsed.orderId.trim() : null;
-  if (!isValidTrackingNumber(t)) t = null;
-  if (!isValidOrderId(o)) o = null;
-  if (t && o && t === o) t = null;
-
-  return {
-    isShipping: Boolean(parsed.isShipping),
-    orderId: o,
-    trackingNumber: t,
-    carrier: parsed.carrier ? parsed.carrier.trim() : null,
-    merchant: parsed.merchant ? parsed.merchant.trim() : null,
-    itemSummary: parsed.itemSummary ? parsed.itemSummary.trim() : null,
-    status: t ? 'shipped' : 'ordered',
-    latestLocation: parsed.latestLocation ? parsed.latestLocation.trim() : null,
-    lastEventText: parsed.lastEventText ? parsed.lastEventText.trim() : null,
-  };
 }
 
 /**
@@ -396,20 +275,6 @@ export function extractWithRegex(email: ParsedEmail): ExtractedShipment {
 
   // 2. Order ID
   let orderId: string | null = null;
-  const INVALID_ORDER_WORDS = new Set([
-    'number',
-    'details',
-    'summary',
-    'confirmation',
-    'status',
-    'update',
-    'shipped',
-    'delivered',
-    'package',
-    'shipment',
-    'information',
-  ]);
-
   const amazonOrderMatch = fullText.match(/\b([0-9]{3}-[0-9]{7}-[0-9]{7})\b/);
   // Match specific multi-word phrases first (e.g. "Order Number:", "Order ID:", "Objednávka č.")
   const specificOrderMatch = fullText.match(
@@ -424,12 +289,12 @@ export function extractWithRegex(email: ParsedEmail): ExtractedShipment {
     orderId = amazonOrderMatch[1];
   } else if (specificOrderMatch) {
     const candidate = specificOrderMatch[1].replace(/^#/, '').trim();
-    if (!INVALID_ORDER_WORDS.has(candidate.toLowerCase())) {
+    if (isValidOrderId(candidate)) {
       orderId = candidate;
     }
   } else if (genericOrderMatch) {
     const candidate = genericOrderMatch[1].replace(/^#/, '').trim();
-    if (!INVALID_ORDER_WORDS.has(candidate.toLowerCase())) {
+    if (isValidOrderId(candidate)) {
       orderId = candidate;
     }
   }
@@ -447,7 +312,7 @@ export function extractWithRegex(email: ParsedEmail): ExtractedShipment {
     const linkOrderMatch = fullText.match(/(?:\[Extracted Link Data\].*?Order ID:\s*|Order ID:\s*)([a-zA-Z0-9_-]{5,35})/i);
     if (linkOrderMatch) {
       const candidate = linkOrderMatch[1].trim();
-      if (!INVALID_ORDER_WORDS.has(candidate.toLowerCase())) {
+      if (isValidOrderId(candidate)) {
         orderId = candidate;
       }
     }
@@ -569,15 +434,7 @@ export function extractWithRegex(email: ParsedEmail): ExtractedShipment {
     (trackingNumber || (orderId && merchant) || (hasShippingContext && (trackingNumber || orderId || merchant)))
   );
 
-  let cleanTracking = isValidTrackingNumber(trackingNumber) ? trackingNumber : null;
-  let cleanOrder = isValidOrderId(orderId) ? orderId : null;
-  if (cleanTracking && cleanOrder && cleanTracking === cleanOrder) {
-    cleanTracking = null;
-  }
-
-  // 4. Status detection: Emails NEVER determine delivery.
-  // 17TRACK is the single source of truth for live carrier status.
-  const status: PackageStatus = cleanTracking ? 'shipped' : 'ordered';
+  const ids = cleanIdentifiers(trackingNumber, orderId);
 
   let lastEventText: string | null = null;
   const pinMatch = fullText.match(/(?:PIN|kód(?: pro)? vyzvednutí|heslo pro výdej)[:\s]+([0-9]{4,8})/i);
@@ -605,12 +462,10 @@ export function extractWithRegex(email: ParsedEmail): ExtractedShipment {
 
   return {
     isShipping,
-    orderId: cleanOrder,
-    trackingNumber: cleanTracking,
+    ...ids,
     carrier,
     merchant,
     itemSummary,
-    status,
     latestLocation: null,
     lastEventText,
   };
@@ -692,16 +547,11 @@ export function extractShipmentsWithRegex(email: ParsedEmail): ExtractedShipment
         }
       }
 
-      let cleanTrack = isValidTrackingNumber(tracking) ? tracking : null;
-      let cleanOrder = isValidOrderId(orderId) ? orderId : null;
-      if (cleanTrack && cleanOrder && cleanTrack === cleanOrder) {
-        cleanTrack = null;
-      }
-
+      const ids = cleanIdentifiers(tracking, orderId);
       results.push({
         isShipping: true,
-        orderId: cleanOrder,
-        trackingNumber: cleanTrack,
+        orderId: ids.orderId,
+        trackingNumber: ids.trackingNumber,
         carrier,
         merchant: base.merchant || (/aliexpress/i.test(email.sender + email.cleanBody) ? 'AliExpress' : null),
         itemSummary: itemTitle || base.itemSummary,
@@ -716,49 +566,4 @@ export function extractShipmentsWithRegex(email: ParsedEmail): ExtractedShipment
 
   // Single shipment fallback
   return [extractWithRegex(email)];
-}
-
-/**
- * Extracts all shipments from an email (handles both single-package and multi-package digest emails).
- */
-export async function extractShipments(email: ParsedEmail): Promise<ExtractedShipment[]> {
-  const apiKey = process.env.GEMINI_API_KEY;
-
-  if (apiKey && apiKey.trim().length > 0) {
-    try {
-      const batchRes = await extractBatchWithGemini([email], apiKey.trim());
-      const res = batchRes.get(email.gmailMessageId);
-      if (res) {
-        if (!res.isShipping || res.shipments.length === 0) {
-          return [];
-        }
-        return res.shipments;
-      }
-    } catch (err) {
-      console.warn(
-        `\x1b[33m[WARN] Gemini extraction failed for ${email.gmailMessageId}, falling back to Regex: ${err instanceof Error ? err.message : String(err)}\x1b[0m`
-      );
-    }
-  }
-
-  return extractShipmentsWithRegex(email);
-}
-
-/**
- * Unified single-shipment extractor (preserves backwards compatibility).
- */
-export async function extractShipment(email: ParsedEmail): Promise<ExtractedShipment> {
-  const apiKey = process.env.GEMINI_API_KEY;
-
-  if (apiKey && apiKey.trim().length > 0) {
-    try {
-      return await extractWithGemini(email, apiKey.trim());
-    } catch (err) {
-      console.warn(
-        `\x1b[33m[WARN] Gemini extraction failed for ${email.gmailMessageId}, falling back to Regex: ${err instanceof Error ? err.message : String(err)}\x1b[0m`
-      );
-    }
-  }
-
-  return extractWithRegex(email);
 }

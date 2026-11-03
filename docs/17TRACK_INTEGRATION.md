@@ -1,90 +1,61 @@
-# 17TRACK Cloud Integration
+# 17TRACK Integration
 
-The tracker synchronizes directly with a free **17TRACK Consumer Account** (buyer portal) at [buyer.17track.net](https://buyer.17track.net). This provides real-time carrier checkpoints, automatic carrier detection, push-based delivery statuses, and cloud backups without requiring an enterprise API subscription.
+The tracker uses a free **17TRACK consumer account** through the API behind the buyer web app at buyer.17track.net. This API is **unofficial and undocumented**: it is what the web app itself calls, so it can change without notice. All of its parsing lives in `parseTrackItem()` and `listTracks()` in `src/carrier.ts`; that is where to look when sync breaks.
 
----
+Configuration: `SEVENTEENTRACK_EMAIL` and `SEVENTEENTRACK_PASSWORD`. Without them, carrier sync is skipped and packages keep their email-derived status.
 
-## 1. Authentication & Session Management
+## Login
 
-17TRACK buyer login uses RSA-encrypted passwords:
-1. **Public Key:** 17TRACK's buyer portal exposes a 2048-bit RSA public key (`MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA3Q32xS+bV5k...`).
-2. **Encryption:** [`rsaEncryptPassword()`](file:///home/tomas/Projects/shipping-tracker/src/carrier.ts) encrypts the password with RSA PKCS#1 v1.5 padding using Node's `node:crypto.publicEncrypt`.
-3. **Session Cookies:** The server calls `https://buyer.17track.net/buyer/orderApi/v1/user/login` and caches the returned session cookies (`_yq_bid`, `_yq_bsid`, etc.) in memory.
-4. **Auto Re-login:** When a session cookie expires or returns `res.status === 401`, the system calls `reset17TrackBuyerSession()` and re-authenticates automatically.
+`POST https://user.17track.net/user-api/v1/sign-in-by-password` with `{ account, password, source: 0 }`. The password is RSA-encrypted (PKCS#1 v1.5) with the 17TRACK public key embedded in `carrier.ts`. The `Set-Cookie` session is cached in memory for 12 hours, and a `csrf_token` cookie, if present, is sent back as `X-CSRF-Token`.
 
----
+## Calls
 
-## 2. API Endpoints
+All calls are `POST https://buyer.17track.net/orderapi/call` with body `{ version: '1.0', method, param, sourcetype: 0 }`. The response is `{ Code, Message, Json }`, where `Json` may itself be a JSON string.
 
-All calls are routed to `https://buyer.17track.net/buyer/orderApi/v1/...` with JSON payloads:
+| Method | Param | Used for |
+|---|---|---|
+| `GetTrackInfoList` | `{ IsArchived, Page, PerPage: 50 }` | list the account; pages are followed until one returns fewer than 50 items (max 20 pages) |
+| `AddTrackNo` | `{ TrackNos: [num] }` | register a number. `Code` 0 means added; `-11010101` means already present. Any other code means 17TRACK can't track it, and the package moves to Misc |
+| `SetTrackRemark` | `{ TrackInfoId, Remark }` | `[Merchant] Item summary` label (max 200 chars) |
+| `SetTrackArchived` | `{ TrackInfoIds: [id] }` | archive delivered items, keeping the free account under its active-slot limit |
 
-### Registration (`/order/addBatchOrder`)
-Submits new tracking numbers to the user's 17TRACK account.
-```json
-{
-  "orderList": [
-    {
-      "orderNumber": "YT2630200704530542",
-      "carrier": 0
-    }
-  ]
-}
-```
-*Note:* Setting `carrier: 0` triggers 17TRACK's auto-carrier detection. If 17TRACK does not recognize or track the number, the system automatically tags the order as `is_misc = 1`.
+Fields read from list items:
 
-### Remark Labeling (`/order/setTagBatch`)
-Applies custom remarks so shipments are clearly identified in both 17TRACK mobile apps and web views:
-```json
-{
-  "orderList": [
-    {
-      "orderNumber": "YT2630200704530542",
-      "tag": "[MCHOSE] Wireless Gaming Mouse"
-    }
-  ]
-}
-```
-Formatted via [`format17TrackRemark(merchant, items)`](file:///home/tomas/Projects/shipping-tracker/src/carrier.ts) (max length: 200 chars).
+| Field | Meaning |
+|---|---|
+| `FTrackInfoId`, `FTrackNo`, `FRemark` | account item ID, tracking number, our `[Merchant] Item` label |
+| `FPackageState` | status code (table below); absent while 17TRACK is still searching |
+| `FTrackStateType` | `0` invalid (17TRACK can't track it; carrier not detected, candidates in `FFirstCarrierOptions`), `2` tracked, `3` timed out |
+| `FFirstCarrier`, `FSecondCarrier` | numeric carrier codes (origin and last-mile, `0` = none), named via `CARRIER_NAMES` in `carrier.ts` |
+| `FLastEvent` | JSON string `{ z: text, a: local time without zone, c/d: location, dd: { d, t, tz } }`, or `""` when there is no event. The time is taken from `dd` (it has the zone offset), falling back to `a` |
 
-### Querying Checkpoints (`/order/queryOrderPageList`)
-Queries active tracking progress, event logs, latest location, and package status.
-```json
-{
-  "page": { "num": 1, "size": 100 },
-  "order": { "isArchived": 0 }
-}
-```
+The list gives only the latest event; the full checkpoint history isn't available through this API (the 17TRACK web app links to t.17track.net for it). `FCheckpoints` is still parsed in case it appears, but it has not been seen in real responses. Carrier names are not in the response: the full code list is at `res.17track.net/asset/carrier/info/carrier.en.js`, and `CARRIER_NAMES` holds the codes we see. Unknown codes leave the package's carrier unchanged.
 
-### Archiving (`/order/archived`)
-Archives delivered packages on 17TRACK once completed, keeping the active tracking view clean.
-```json
-{
-  "orderNumbers": ["4037864535"]
-}
-```
+Other read-only methods the web app uses: `GetIndexData { IsArchived }` (slot quota `utn: { cnum: limit, unum: used, inum: invalid, anum: archived }`, plus counts per state), `GetTrackInfoById { isa, tids: [...] }` (refresh specific items). `GetTrackInfoList` returns `pageInfo.TotalCount` and also accepts `Item` (search), `ct`/`ut` (date ranges) and `ob` (sort).
 
----
+## Status mapping (`map17TrackStatus`)
 
-## 3. Status Mapping
+Labels come from 17TRACK's own enum (`res.17track.net/i18n/merge-i18n/enum/enum.en.js`).
 
-17TRACK represents package states using numeric integers in `FPackageState`:
+| `FPackageState` | 17TRACK label | Status |
+|---|---|---|
+| 0 | Not found | `shipped` |
+| 10 | In transit | `shipped` |
+| 20 | Expired | `exception` |
+| 30 | Pick up (out for delivery / at local facility) | `out_for_delivery` |
+| 35 | Undelivered (failed delivery attempt) | `exception` |
+| 40 | Delivered | `delivered` |
+| 50 | Alert | `exception` |
+| `FTrackStateType` 3, not delivered | timed out | `exception` |
+| item in the archived list | — | `delivered` |
 
-| 17TRACK Code | Internal Status | Description |
-|:---:|---|---|
-| `0` | `ordered` | Not Found / Registered, awaiting carrier scan |
-| `10` | `shipped` | In Transit / Normal shipping progress |
-| `20` | `exception` | Delivery Exception / Customs hold / Failed attempt |
-| `30` | `out_for_delivery` | Out for Delivery / Available for pickup |
-| `40` | `delivered` | Delivered / Collected |
+Archived means delivered because this app only archives packages it already considers delivered: sync archives items 17TRACK reports as delivered, and import archives packages that are delivered in SQLite. So an archived item counts as delivered even when 17TRACK never tracked it.
 
-The mapping is handled in [`map17TrackStatus()`](file:///home/tomas/Projects/shipping-tracker/src/carrier.ts).
+## Flows
 
----
-
-## 4. Cold-Start Rehydration (`rehydrateFrom17Track()`)
-
-When deploying to ephemeral hosting (such as free-tier Render instances without persistent disks) where the SQLite database initializes empty:
-1. On startup, `syncCarrierStatuses()` detects that the database has 0 packages.
-2. It calls [`rehydrateFrom17Track()`](file:///home/tomas/Projects/shipping-tracker/src/carrier.ts) to query the user's 17TRACK account.
-3. It parses previously registered tracking numbers, tags, and status history, reconstructing the package catalog into SQLite with `is_misc = 0` and `tracker_registered = 1`.
-4. Subsequent email ingestion then seamlessly reconciles new messages with existing tracked shipments.
+- **Every sync** (`syncCarrierStatuses`):
+  1. register the active tracked packages that aren't in the account yet;
+  2. for every listed item (`trackState`): an **invalid** one whose number is a package's primary tracking number moves that package to Misc; one that is still **searching** gets no update, so the package keeps its status; every other item gets its status, event and carrier applied;
+  3. archive the delivered ones.
+- **Dashboard "17TRACK Sync" / `npm run import:17track`** (`importDbPackagesTo17Track`): registers every tracked package, delivered ones included, sets remarks, and archives delivered ones.
+- **Cold start** (`rehydrateFrom17Track`): on an empty database (e.g. a Render free-tier redeploy), rebuilds packages from the active and archived lists, reading merchant and items back from the remarks. Active items that are invalid come back as Misc orders.

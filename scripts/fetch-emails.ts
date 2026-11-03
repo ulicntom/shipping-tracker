@@ -1,5 +1,7 @@
 import { getValidAccessToken, fetchUnreadShippingEmails } from '../src/gmail.ts';
-import { extractShipment, getCarrierTrackingUrl } from '../src/extractor.ts';
+import { getCarrierTrackingUrl } from '../src/extractor.ts';
+import { extractEmails, shippingQuery } from '../src/pipeline.ts';
+import type { ExtractedShipment } from '../src/types.ts';
 import { getDb, getTokens, initDb } from '../src/db.ts';
 import type { ParsedEmail } from '../src/types.ts';
 
@@ -119,8 +121,7 @@ async function main() {
       console.log('Retrieving valid Gmail OAuth token (refreshing automatically if needed)...');
       const token = await getValidAccessToken(clientId, clientSecret);
       console.log(`Querying live Gmail inbox for shipping emails since ${new Date(oneMonthAgo * 1000).toISOString()}...`);
-      const czShippingQuery = `after:${oneMonthAgo} (shipped OR tracking OR dispatched OR parcel OR delivery OR zásilka OR zasilka OR balík OR balik OR odesláno OR odeslano OR doručení OR doruceni OR přepravě OR preprave)`;
-      emails = await fetchUnreadShippingEmails(token, oneMonthAgo, { query: czShippingQuery });
+      emails = await fetchUnreadShippingEmails(token, oneMonthAgo, { query: shippingQuery(oneMonthAgo) });
       isLive = true;
       console.log(`\x1b[32mSuccessfully fetched ${emails.length} live email(s) from Gmail!\x1b[0m\n`);
     } catch (err) {
@@ -144,19 +145,11 @@ async function main() {
   let extractedCount = 0;
   const uniqueTracking = new Map<string, { carrier: string | null; merchant: string | null; status: string; url: string | null }>();
 
+  const extracted = await extractEmails(emails);
+
   for (let i = 0; i < emails.length; i++) {
     const email = emails[i];
-    const shipment = await extractShipment(email);
-    const trackingUrl = getCarrierTrackingUrl(shipment.carrier, shipment.trackingNumber, shipment.orderId);
-
-    if (shipment.trackingNumber) {
-      uniqueTracking.set(shipment.trackingNumber, {
-        carrier: shipment.carrier ?? null,
-        merchant: shipment.merchant ?? null,
-        status: shipment.status,
-        url: trackingUrl,
-      });
-    }
+    const shipments: ExtractedShipment[] = extracted.get(email.gmailMessageId) ?? [];
 
     const emailDate = new Date(email.receivedAtIso).toLocaleDateString('en-US', {
       month: 'short',
@@ -166,10 +159,20 @@ async function main() {
 
     console.log(`\n\x1b[1m[${i + 1}/${emails.length}]\x1b[0m \x1b[90m${emailDate}\x1b[0m - \x1b[1m${email.subject}\x1b[0m`);
     console.log(`    From:            ${email.sender}`);
-    console.log(`    Classification:  ${shipment.isShipping ? '\x1b[32m📦 Shipping Email\x1b[0m' : '\x1b[90m🚫 Not Physical Shipping\x1b[0m'}`);
+    console.log(`    Classification:  ${shipments.length > 0 ? '\x1b[32m📦 Shipping Email\x1b[0m' : '\x1b[90m🚫 Not Physical Shipping\x1b[0m'}`);
+    if (shipments.length > 0) extractedCount++;
 
-    if (shipment.isShipping) {
-      extractedCount++;
+    for (const shipment of shipments) {
+      const trackingUrl = getCarrierTrackingUrl(shipment.carrier, shipment.trackingNumber, shipment.orderId);
+      if (shipment.trackingNumber) {
+        uniqueTracking.set(shipment.trackingNumber, {
+          carrier: shipment.carrier ?? null,
+          merchant: shipment.merchant ?? null,
+          status: shipment.status,
+          url: trackingUrl,
+        });
+      }
+
       const trackHighlight = shipment.trackingNumber
         ? `\x1b[1m\x1b[36m${shipment.trackingNumber}\x1b[0m`
         : '\x1b[33m(Not yet assigned in this email)\x1b[0m';

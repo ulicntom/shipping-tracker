@@ -1,15 +1,19 @@
 import crypto from 'node:crypto';
-import { setTimeout as sleep } from 'node:timers/promises';
-import type { CarrierWebhookUpdate, PackageStatus, TrackingCheckpoint } from './types.ts';
+import type { CarrierWebhookUpdate, PackageRecord, PackageStatus, TrackingCheckpoint } from './types.ts';
 import {
-  getActiveTrackedPackages,
-  getTrackedPackagesForExport,
-  format17TrackRemark,
+  getTrackedPackages,
+  hasPackageWithTracking,
+  insertFromCarrier,
+  markMiscByTracking,
   markPackageRegistered,
   updatePackageFromCarrier,
-  setPackageMisc,
-  getDb,
 } from './db.ts';
+
+/**
+ * Client for the free 17TRACK consumer ("buyer") account at buyer.17track.net.
+ * Login: user.17track.net sign-in with an RSA-encrypted password → session cookies.
+ * Calls: POST buyer.17track.net/orderapi/call with { method, param }.
+ */
 
 const PUBLIC_KEY_PEM = `-----BEGIN PUBLIC KEY-----
 MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA0Y5iQN3VNofXPtZXYZe9
@@ -20,9 +24,17 @@ LHZew6+XtYB8E2+PXc/R7TtLPcMDsPvARrAJMhu5b+yfwJM1zOFChAz3U1w0Zkj1y
 VJQaa/aktmfd0KyFkU2M0xNpPIIcQkywUGCMZEmJkEIyyV/I+H/NvQ+qqU5llwIDAQAB
 -----END PUBLIC KEY-----`;
 
+const USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36';
+const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const PAGE_SIZE = 50;
+const MAX_PAGES = 20;
+/** AddTrackNo result code meaning "already in your list". */
+const ALREADY_ADDED = -11010101;
+const MAX_CHECKPOINTS = 6;
+
 let cachedCookies: string[] | null = null;
 let lastLoginTimeMs = 0;
-const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
 
 export function reset17TrackBuyerSession(): void {
   cachedCookies = null;
@@ -30,23 +42,77 @@ export function reset17TrackBuyerSession(): void {
 }
 
 export function rsaEncryptPassword(password: string): string {
-  return crypto.publicEncrypt(
-    {
-      key: PUBLIC_KEY_PEM,
-      padding: crypto.constants.RSA_PKCS1_PADDING,
-    },
-    Buffer.from(password, 'utf-8')
-  ).toString('base64');
+  return crypto
+    .publicEncrypt({ key: PUBLIC_KEY_PEM, padding: crypto.constants.RSA_PKCS1_PADDING }, Buffer.from(password, 'utf-8'))
+    .toString('base64');
 }
 
+/**
+ * 17TRACK carrier codes (FFirstCarrier / FFirstCarrierOptions / FSecondCarrier) for carriers we see.
+ * Full list: https://res.17track.net/asset/carrier/info/carrier.en.js. Unknown codes leave the carrier as is.
+ */
+const CARRIER_NAMES: Record<number, string> = {
+  1161: 'Austrian Post',
+  3011: 'China Post',
+  3013: 'China EMS',
+  3221: 'Czech Post',
+  7041: 'DHL Paket',
+  7044: 'Deutsche Post',
+  8051: 'Magyar Posta',
+  11031: 'Royal Mail',
+  14044: 'PostNL',
+  16081: 'Poland Post',
+  19141: 'Slovakia Post',
+  21051: 'USPS',
+  100001: 'DHL Express',
+  100002: 'UPS',
+  100003: 'FedEx',
+  100005: 'GLS',
+  100006: 'Aramex',
+  100010: 'DPD (UK)',
+  100012: 'SF Express',
+  100018: 'Hermes',
+  100029: 'Asendia',
+  100043: 'InPost',
+  100132: 'Packeta',
+  100141: 'Geis',
+  100176: 'PPL',
+  100281: 'GLS',
+  100355: 'WEDO',
+  100419: 'Zásilkovna',
+  100483: 'DPD',
+  101451: 'Temu',
+  190008: 'YunExpress',
+  190012: 'Yanwen',
+  190072: 'SUNYOU',
+  190094: '4PX',
+  190271: 'Cainiao',
+  190625: 'AliExpress',
+};
+
+/** "First → Last-mile" carrier label from 17TRACK's numeric codes; undefined when neither is known. */
+export function carrierLabel(first: unknown, second: unknown): string | undefined {
+  const names = [first, second]
+    .map((code) => CARRIER_NAMES[Number(code)])
+    .filter((name): name is string => Boolean(name));
+  const unique = [...new Set(names)];
+  return unique.length > 0 ? unique.join(' → ') : undefined;
+}
+
+/**
+ * Maps 17TRACK's numeric FPackageState (or a status string) to our status.
+ * 0 Not found · 10 In transit · 20 Expired · 30 Pick up / out for delivery · 35 Undelivered (failed attempt)
+ * · 40 Delivered · 50 Alert. Labels come from 17TRACK's own enum (res.17track.net enum.en.js).
+ */
 export function map17TrackStatus(tag: unknown): PackageStatus {
   if (typeof tag === 'number') {
     switch (tag) {
       case 40:
         return 'delivered';
       case 30:
-      case 35:
         return 'out_for_delivery';
+      case 20:
+      case 35:
       case 50:
         return 'exception';
       default:
@@ -60,58 +126,44 @@ export function map17TrackStatus(tag: unknown): PackageStatus {
   return 'shipped';
 }
 
-export function extract17TrackUpdate(entry: any): CarrierWebhookUpdate | null {
-  const trackInfo = entry?.track_info;
-  if (!trackInfo) return null;
+/** "[Merchant] Item summary" label shown in the 17TRACK app; parsed back by rehydrateFrom17Track. */
+export function format17TrackRemark(pkg: {
+  merchant?: string | null;
+  itemSummary?: string | null;
+  orderId?: string | null;
+}): string {
+  const merchant = (pkg.merchant || '').trim();
+  const summary = (pkg.itemSummary || '').trim();
+  const orderId = (pkg.orderId || '').trim();
 
-  const latestStatusTag = trackInfo?.latest_status?.status;
-  const latestEvent = trackInfo?.latest_event;
-  const providerObj = trackInfo?.tracking?.providers?.[0];
-  const providerName = providerObj?.provider?.name;
-  const rawEvents: any[] = Array.isArray(providerObj?.events) ? providerObj.events : [];
+  let remark = '';
+  if (merchant && summary) remark = `[${merchant}] ${summary}`;
+  else if (merchant && orderId) remark = `[${merchant}] Order #${orderId}`;
+  else if (summary) remark = summary;
+  else if (orderId) remark = `Order #${orderId}`;
+  else if (merchant) remark = merchant;
 
-  const checkpoints: TrackingCheckpoint[] = rawEvents
-    .slice(0, 6)
-    .map((ev: any) => ({
-      timeIso: String(ev?.time_iso ?? ev?.time_utc ?? ''),
-      description: String(ev?.description ?? '').trim(),
-      location: ev?.location ? String(ev.location).trim() : undefined,
-    }))
-    .filter((c) => c.description.length > 0);
-
-  const fallbackEvent = checkpoints[0];
-  const lastEventText = latestEvent?.description
-    ? String(latestEvent.description).trim()
-    : fallbackEvent?.description;
-  const latestLocation = latestEvent?.location
-    ? String(latestEvent.location).trim()
-    : fallbackEvent?.location;
-  const lastEventTimeIso = latestEvent?.time_iso
-    ? String(latestEvent.time_iso)
-    : fallbackEvent?.timeIso;
-
-  return {
-    trackingNumber: String(entry.number),
-    carrier: providerName ? String(providerName) : undefined,
-    status: map17TrackStatus(latestStatusTag ?? entry?.track?.e),
-    latestLocation: latestLocation || undefined,
-    lastEventText: lastEventText || undefined,
-    lastEventTimeIso: lastEventTimeIso || undefined,
-    eventsJson: checkpoints.length > 0 ? JSON.stringify(checkpoints) : undefined,
-    estimatedDeliveryIso: trackInfo?.time_metrics?.estimated_delivery_date?.from ?? undefined,
-    updatedAtIso: lastEventTimeIso || new Date().toISOString(),
-  };
+  // 17TRACK limit: 200 chars, single line
+  remark = remark.replace(/[\r\n\t]+/g, ' ').trim();
+  return remark.length > 200 ? remark.slice(0, 197) + '...' : remark;
 }
 
+function parseRemark(remark: unknown): { merchant: string | null; itemSummary: string | null } {
+  const str = String(remark || '').trim();
+  const match = str.match(/^\[([^\]]+)\]\s*(.*)$/);
+  if (match) return { merchant: match[1].trim(), itemSummary: match[2].trim() };
+  return { merchant: str ? 'Online Order' : null, itemSummary: str || null };
+}
+
+// ---------------------------------------------------------------------------
+// HTTP
+// ---------------------------------------------------------------------------
+
 export async function login17TrackBuyer(email: string, pass: string): Promise<string[]> {
-  const encPassword = rsaEncryptPassword(pass);
   const res = await fetch('https://user.17track.net/user-api/v1/sign-in-by-password', {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
-    },
-    body: JSON.stringify({ account: email.trim(), password: encPassword, source: 0 }),
+    headers: { 'Content-Type': 'application/json', 'User-Agent': USER_AGENT },
+    body: JSON.stringify({ account: email.trim(), password: rsaEncryptPassword(pass), source: 0 }),
     signal: AbortSignal.timeout(10_000),
   });
 
@@ -136,35 +188,276 @@ export async function login17TrackBuyer(email: string, pass: string): Promise<st
   return setCookies;
 }
 
+function credentials(): { email: string; pass: string } | null {
+  const email = process.env.SEVENTEENTRACK_EMAIL;
+  const pass = process.env.SEVENTEENTRACK_PASSWORD;
+  return email && pass ? { email, pass } : null;
+}
+
+async function ensureSession(email: string, pass: string): Promise<string[]> {
+  if (!cachedCookies || Date.now() - lastLoginTimeMs > SESSION_TTL_MS) {
+    await login17TrackBuyer(email, pass);
+  }
+  return cachedCookies!;
+}
+
+interface OrderApiResponse {
+  Code: number;
+  Message?: string;
+  Json?: any;
+}
+
 export async function call17TrackBuyerOrderApi(
   method: string,
   param: Record<string, unknown>,
   cookies: string[]
-): Promise<{ Code: number; Message?: string; Json?: any }> {
+): Promise<OrderApiResponse> {
   const cookieHeader = cookies.map((c) => c.split(';')[0]).join('; ');
   const csrfToken = cookies.find((c) => c.includes('csrf_token='))?.match(/csrf_token=([^;]+)/)?.[1];
   const res = await fetch('https://buyer.17track.net/orderapi/call', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+      'User-Agent': USER_AGENT,
       Cookie: cookieHeader,
       ...(csrfToken ? { 'X-CSRF-Token': csrfToken } : {}),
     },
-    body: JSON.stringify({
-      version: '1.0',
-      method,
-      param,
-      sourcetype: 0,
-    }),
+    body: JSON.stringify({ version: '1.0', method, param, sourcetype: 0 }),
     signal: AbortSignal.timeout(10_000),
   });
 
   if (!res.ok) {
     throw new Error(`17TRACK OrderApi ${method} failed with HTTP ${res.status}`);
   }
+  return res.json() as Promise<OrderApiResponse>;
+}
 
-  return res.json() as Promise<{ Code: number; Message?: string; Json?: any }>;
+// ---------------------------------------------------------------------------
+// Account operations
+// ---------------------------------------------------------------------------
+
+/** A 17TRACK event: z = text, a = local time without zone, c/d = location, dd = time with zone offset. */
+interface TrackEvent {
+  z?: string;
+  a?: string;
+  c?: string;
+  d?: string;
+  dd?: { d?: string; t?: string; tz?: string | null };
+}
+
+/** One entry of the GetTrackInfoList response (only the fields we use). */
+interface TrackItem {
+  FTrackInfoId?: string | number;
+  FTrackNo?: string;
+  FRemark?: string;
+  FPackageState?: number;
+  /** 0 = invalid (17TRACK can't track it, e.g. carrier not detected), 2 = tracked, 3 = timed out. */
+  FTrackStateType?: number;
+  FFirstCarrier?: number;
+  FSecondCarrier?: number;
+  FLastEvent?: string | TrackEvent;
+  FCheckpoints?: TrackEvent[];
+}
+
+function trackNo(item: TrackItem): string {
+  return String(item.FTrackNo ?? '').trim();
+}
+
+/**
+ * Whether 17TRACK has a usable result for an item, mirroring the buyer web app:
+ * - invalid: FTrackStateType 0 (17TRACK can't track the number);
+ * - searching: tracked but no FPackageState yet (just added, still querying the carrier);
+ * - tracked: everything else.
+ */
+export function trackState(item: TrackItem): 'invalid' | 'searching' | 'tracked' {
+  if (item.FTrackStateType === 0) return 'invalid';
+  if (item.FPackageState === undefined || item.FPackageState === null) return 'searching';
+  return 'tracked';
+}
+
+/** Lists every tracked number in the account, following pages until a short page. */
+async function listTracks(cookies: string[], archived: boolean): Promise<TrackItem[]> {
+  const all: TrackItem[] = [];
+  for (let page = 1; page <= MAX_PAGES; page++) {
+    const res = await call17TrackBuyerOrderApi('GetTrackInfoList', { IsArchived: archived, Page: page, PerPage: PAGE_SIZE }, cookies);
+    const items: TrackItem[] = typeof res.Json === 'string' ? JSON.parse(res.Json) : (res.Json ?? []);
+    all.push(...items);
+    if (items.length < PAGE_SIZE) break;
+  }
+  return all;
+}
+
+/** Adds a number to the account. Returns the new TrackInfoId when 17TRACK reports one. */
+async function addTrack(cookies: string[], num: string): Promise<{ ok: boolean; trackInfoId?: string; message?: string }> {
+  const res = await call17TrackBuyerOrderApi('AddTrackNo', { TrackNos: [num] }, cookies);
+  const ok = res.Code === 0 || res.Code === ALREADY_ADDED;
+  const id = res.Json?.Items?.[0]?.FTrackInfoId;
+  return { ok, trackInfoId: id ? String(id) : undefined, message: res.Message || `code ${res.Code}` };
+}
+
+async function setRemark(cookies: string[], trackInfoId: string, remark: string): Promise<boolean> {
+  const res = await call17TrackBuyerOrderApi('SetTrackRemark', { TrackInfoId: trackInfoId, Remark: remark.slice(0, 200) }, cookies);
+  return res.Code === 0;
+}
+
+async function archive(cookies: string[], trackInfoId: string): Promise<void> {
+  await call17TrackBuyerOrderApi('SetTrackArchived', { TrackInfoIds: [trackInfoId] }, cookies);
+}
+
+function toIso(value: unknown): string | undefined {
+  if (!value) return undefined;
+  const d = new Date(String(value));
+  return Number.isNaN(d.getTime()) ? undefined : d.toISOString();
+}
+
+/** Event time, using the zone offset in `dd` when present (`a` has no zone and would be read as server time). */
+function eventTimeIso(ev: TrackEvent): string | undefined {
+  const dd = ev.dd;
+  if (dd?.d && dd.t && dd.tz && /^[+-]\d{2}:\d{2}$/.test(dd.tz)) {
+    const zoned = toIso(`${dd.d}T${dd.t}${dd.tz}`);
+    if (zoned) return zoned;
+  }
+  return toIso(ev.a);
+}
+
+/**
+ * Converts a 17TRACK list entry into a status update for SQLite.
+ * `archived` marks entries from the archived list. This app only archives packages it already considers
+ * delivered (17TRACK state 40 in sync, or delivered in SQLite on import), so archived means delivered even
+ * when 17TRACK itself never tracked the number.
+ */
+export function parseTrackItem(item: TrackItem, options: { archived?: boolean } = {}): CarrierWebhookUpdate {
+  const checkpoints: TrackingCheckpoint[] = [];
+  let lastEventText: string | undefined;
+  let latestLocation: string | undefined;
+  let lastEventTimeIso: string | undefined;
+
+  if (item.FLastEvent) {
+    try {
+      const ev: TrackEvent = typeof item.FLastEvent === 'string' ? JSON.parse(item.FLastEvent) : item.FLastEvent;
+      lastEventText = ev.z ? String(ev.z).trim() : undefined;
+      latestLocation = [ev.c, ev.d].filter(Boolean).join(', ') || undefined;
+      lastEventTimeIso = eventTimeIso(ev);
+      if (lastEventText) {
+        checkpoints.push({ timeIso: lastEventTimeIso || new Date().toISOString(), description: lastEventText, location: latestLocation });
+      }
+    } catch {
+      // Malformed event JSON: keep the status, skip the event
+    }
+  }
+
+  for (const cp of (item.FCheckpoints ?? []).slice(0, MAX_CHECKPOINTS)) {
+    const description = String(cp.z ?? '').trim();
+    if (description) {
+      checkpoints.push({
+        timeIso: eventTimeIso(cp) ?? '',
+        description,
+        location: [cp.c, cp.d].filter(Boolean).join(', ') || undefined,
+      });
+    }
+  }
+
+  let status = map17TrackStatus(item.FPackageState);
+  // Timed out without a delivery: 17TRACK flags it as overdue
+  if (item.FTrackStateType === 3 && status !== 'delivered') status = 'exception';
+  if (options.archived) status = 'delivered';
+
+  return {
+    trackingNumber: trackNo(item),
+    carrier: carrierLabel(item.FFirstCarrier, item.FSecondCarrier),
+    status,
+    lastEventText,
+    latestLocation,
+    lastEventTimeIso,
+    eventsJson: checkpoints.length > 0 ? JSON.stringify(checkpoints) : undefined,
+    updatedAtIso: lastEventTimeIso || new Date().toISOString(),
+  };
+}
+
+/**
+ * Registers any missing tracking numbers, returns status updates for everything in the active list,
+ * and archives delivered items so the free account stays under its slot limit.
+ * Numbers 17TRACK refuses to add, or lists as invalid, are moved to Misc. Items still being searched
+ * produce no update, so a package keeps its current status until 17TRACK has a result.
+ */
+export async function sync17TrackBuyer(
+  trackingNumbers: string[],
+  email: string,
+  pass: string
+): Promise<CarrierWebhookUpdate[]> {
+  if (trackingNumbers.length === 0) return [];
+  const cookies = await ensureSession(email, pass);
+  const items = await listTracks(cookies, false);
+  const listed = new Set(items.map(trackNo));
+  const requested = new Set(trackingNumbers);
+
+  for (const num of trackingNumbers) {
+    if (listed.has(num)) {
+      markPackageRegistered(num);
+      continue;
+    }
+    try {
+      const added = await addTrack(cookies, num);
+      if (added.ok) {
+        markPackageRegistered(num);
+        console.log(`[17TRACK] Added package ${num} to tracking list`);
+      } else {
+        console.warn(`[17TRACK] 17TRACK could not track ${num} (${added.message}): moving to Misc`);
+        markMiscByTracking(num);
+      }
+    } catch (err) {
+      console.warn(`[17TRACK] Could not add ${num}:`, err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  const updates: CarrierWebhookUpdate[] = [];
+  for (const item of items) {
+    const num = trackNo(item);
+    if (!num) continue;
+    const state = trackState(item);
+    if (state === 'invalid') {
+      // Only a package's primary number moves it; an old handover code going invalid must not
+      if (requested.has(num) && markMiscByTracking(num)) {
+        console.warn(`[17TRACK] 17TRACK cannot track ${num} (invalid, carrier not detected): moving to Misc`);
+      }
+      continue;
+    }
+    if (state === 'searching') continue;
+    const update = parseTrackItem(item);
+    updates.push(update);
+    if (update.status === 'delivered' && item.FTrackInfoId) {
+      await archive(cookies, String(item.FTrackInfoId)).catch(() => {
+        // Non-critical: retried on the next sync
+      });
+    }
+  }
+  return updates;
+}
+
+/** Pulls live statuses for all active tracked packages from 17TRACK into SQLite. */
+export async function syncCarrierStatuses(): Promise<{ checked: number; updated: number }> {
+  const codes = getTrackedPackages()
+    .map((p) => (p.trackingNumber ?? '').trim())
+    .filter(Boolean);
+  if (codes.length === 0) {
+    return { checked: 0, updated: 0 };
+  }
+
+  const creds = credentials();
+  if (!creds) {
+    console.info('[CARRIER] No 17TRACK credentials configured (set SEVENTEENTRACK_EMAIL and SEVENTEENTRACK_PASSWORD in .env).');
+    return { checked: codes.length, updated: 0 };
+  }
+
+  let updates: CarrierWebhookUpdate[] = [];
+  try {
+    updates = await sync17TrackBuyer(codes, creds.email, creds.pass);
+  } catch (err) {
+    console.warn('[17TRACK] Consumer account sync failed:', err instanceof Error ? err.message : String(err));
+  }
+
+  const updated = updates.filter((u) => updatePackageFromCarrier(u)).length;
+  return { checked: codes.length, updated };
 }
 
 export interface Import17TrackResult {
@@ -176,123 +469,61 @@ export interface Import17TrackResult {
   errors: string[];
 }
 
-export async function set17TrackRemark(
-  trackInfoId: string,
-  remark: string,
-  cookies: string[]
-): Promise<boolean> {
-  if (!trackInfoId || !remark) return false;
-  try {
-    const res = await call17TrackBuyerOrderApi(
-      'SetTrackRemark',
-      { TrackInfoId: trackInfoId, Remark: remark.slice(0, 200) },
-      cookies
-    );
-    return res.Code === 0;
-  } catch (err) {
-    console.warn(`[17TRACK] Failed to set remark on ${trackInfoId}:`, err instanceof Error ? err.message : String(err));
-    return false;
-  }
-}
-
-export async function importDbPackagesTo17Track(options: {
-  includeDelivered?: boolean;
-} = { includeDelivered: true }): Promise<Import17TrackResult> {
-  const email = process.env.SEVENTEENTRACK_EMAIL;
-  const pass = process.env.SEVENTEENTRACK_PASSWORD;
-
-  if (!email || !pass) {
+/**
+ * Pushes SQLite packages into the 17TRACK account: registers missing numbers, sets
+ * "[Merchant] Item" remarks, and archives delivered ones. Used by the dashboard's 17TRACK button
+ * and `npm run import:17track`.
+ */
+export async function importDbPackagesTo17Track(
+  options: { includeDelivered?: boolean } = { includeDelivered: true }
+): Promise<Import17TrackResult> {
+  const creds = credentials();
+  if (!creds) {
     throw new Error('SEVENTEENTRACK_EMAIL and SEVENTEENTRACK_PASSWORD are required to import into 17TRACK.');
   }
 
-  const packagesToImport = getTrackedPackagesForExport(options.includeDelivered ?? true);
-  const result: Import17TrackResult = {
-    total: packagesToImport.length,
-    registered: 0,
-    remarksUpdated: 0,
-    archived: 0,
-    skipped: 0,
-    errors: [],
+  const packages: PackageRecord[] = getTrackedPackages({ includeDelivered: options.includeDelivered ?? true });
+  const result: Import17TrackResult = { total: packages.length, registered: 0, remarksUpdated: 0, archived: 0, skipped: 0, errors: [] };
+  if (packages.length === 0) return result;
+
+  const cookies = await ensureSession(creds.email, creds.pass);
+  const account = new Map<string, { trackInfoId: string; remark?: string; archived: boolean }>();
+  const remember = (item: TrackItem, archived: boolean) => {
+    const num = trackNo(item);
+    if (num && !account.has(num)) {
+      account.set(num, { trackInfoId: String(item.FTrackInfoId ?? ''), remark: item.FRemark, archived });
+    }
   };
-
-  if (packagesToImport.length === 0) {
-    return result;
-  }
-
-  if (!cachedCookies || Date.now() - lastLoginTimeMs > SESSION_TTL_MS) {
-    await login17TrackBuyer(email, pass);
-  }
-  const cookies = cachedCookies!;
-
-  // 1. Fetch current active packages in 17TRACK account
-  const activeRes = await call17TrackBuyerOrderApi(
-    'GetTrackInfoList',
-    { IsArchived: false, Page: 1, PerPage: 50 },
-    cookies
-  );
-  const activeItems: any[] = typeof activeRes.Json === 'string' ? JSON.parse(activeRes.Json) : activeRes.Json ?? [];
-
-  let archivedItems: any[] = [];
+  (await listTracks(cookies, false)).forEach((item) => remember(item, false));
   try {
-    const archRes = await call17TrackBuyerOrderApi(
-      'GetTrackInfoList',
-      { IsArchived: true, Page: 1, PerPage: 50 },
-      cookies
-    );
-    archivedItems = typeof archRes.Json === 'string' ? JSON.parse(archRes.Json) : archRes.Json ?? [];
+    (await listTracks(cookies, true)).forEach((item) => remember(item, true));
   } catch {
-    // Non-critical if archived list cannot be fetched
+    // Archived list is only used to avoid re-archiving; safe to skip
   }
 
-  const existingMap = new Map<string, { trackInfoId: string; remark?: string; isArchived: boolean }>();
-  for (const item of activeItems) {
-    const code = String(item.FTrackNo || item.trackNo || item.number || '').trim();
-    if (code) {
-      existingMap.set(code, {
-        trackInfoId: String(item.FTrackInfoId || ''),
-        remark: item.FRemark,
-        isArchived: false,
-      });
-    }
-  }
-  for (const item of archivedItems) {
-    const code = String(item.FTrackNo || item.trackNo || item.number || '').trim();
-    if (code && !existingMap.has(code)) {
-      existingMap.set(code, {
-        trackInfoId: String(item.FTrackInfoId || ''),
-        remark: item.FRemark,
-        isArchived: true,
-      });
-    }
-  }
-
-  // 2. Iterate each package from SQLite
-  for (const pkg of packagesToImport) {
-    const num = pkg.trackingNumber.trim();
+  for (const pkg of packages) {
+    const num = (pkg.trackingNumber ?? '').trim();
     if (!num) {
       result.skipped++;
       continue;
     }
 
-    let trackInfoId = existingMap.get(num)?.trackInfoId;
-    let isArchived = existingMap.get(num)?.isArchived ?? false;
-    let existingRemark = existingMap.get(num)?.remark;
-
-    // Register if missing in 17TRACK
-    if (!trackInfoId) {
+    let entry = account.get(num);
+    if (!entry?.trackInfoId) {
       try {
-        const addRes = await call17TrackBuyerOrderApi('AddTrackNo', { TrackNos: [num] }, cookies);
-        if (addRes.Code === 0 || addRes.Code === -11010101) {
+        const added = await addTrack(cookies, num);
+        if (!added.ok) {
+          result.errors.push(`Failed to register ${num}: ${added.message}`);
+        } else {
           result.registered++;
           markPackageRegistered(num);
           console.log(`[17TRACK IMPORT] Registered ${num} (${pkg.merchant || 'Unknown'})`);
-
-          const addedItem = addRes.Json?.Items?.[0];
-          if (addedItem?.FTrackInfoId) {
-            trackInfoId = String(addedItem.FTrackInfoId);
+          if (!added.trackInfoId) {
+            // Some responses omit the new ID; look it up in the refreshed list
+            const relisted = (await listTracks(cookies, false)).find((it) => trackNo(it) === num);
+            if (relisted) remember(relisted, false);
           }
-        } else {
-          result.errors.push(`Failed to register ${num}: ${addRes.Message || 'code ' + addRes.Code}`);
+          entry = account.get(num) ?? (added.trackInfoId ? { trackInfoId: added.trackInfoId, archived: false } : undefined);
         }
       } catch (err) {
         result.errors.push(`Add ${num} error: ${err instanceof Error ? err.message : String(err)}`);
@@ -301,43 +532,23 @@ export async function importDbPackagesTo17Track(options: {
       markPackageRegistered(num);
     }
 
-    // If trackInfoId is still missing (e.g. duplicate or newly added without Items), re-query active list
-    if (!trackInfoId) {
-      try {
-        const queryRes = await call17TrackBuyerOrderApi(
-          'GetTrackInfoList',
-          { IsArchived: false, Page: 1, PerPage: 50 },
-          cookies
-        );
-        const latestItems: any[] = typeof queryRes.Json === 'string' ? JSON.parse(queryRes.Json) : queryRes.Json ?? [];
-        const match = latestItems.find((it) => String(it.FTrackNo || it.trackNo || '').trim() === num);
-        if (match) {
-          trackInfoId = String(match.FTrackInfoId || '');
-          existingRemark = match.FRemark;
-        }
-      } catch {
-        // ignore
-      }
-    }
+    if (!entry?.trackInfoId) continue;
 
-    // Set or update remark
-    const targetRemark = format17TrackRemark(pkg);
-    if (trackInfoId && targetRemark && existingRemark !== targetRemark) {
+    const remark = format17TrackRemark(pkg);
+    if (remark && entry.remark !== remark) {
       try {
-        const remarkOk = await set17TrackRemark(trackInfoId, targetRemark, cookies);
-        if (remarkOk) {
+        if (await setRemark(cookies, entry.trackInfoId, remark)) {
           result.remarksUpdated++;
-          console.log(`[17TRACK IMPORT] Set remark on ${num}: "${targetRemark}"`);
+          console.log(`[17TRACK IMPORT] Set remark on ${num}: "${remark}"`);
         }
       } catch (err) {
         result.errors.push(`Remark ${num} error: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
 
-    // Auto-archive delivered packages if active
-    if (trackInfoId && pkg.status === 'delivered' && !isArchived) {
+    if (pkg.status === 'delivered' && !entry.archived) {
       try {
-        await call17TrackBuyerOrderApi('SetTrackArchived', { TrackInfoIds: [trackInfoId] }, cookies);
+        await archive(cookies, entry.trackInfoId);
         result.archived++;
         console.log(`[17TRACK IMPORT] Archived delivered package ${num}`);
       } catch (err) {
@@ -349,334 +560,43 @@ export async function importDbPackagesTo17Track(options: {
   return result;
 }
 
-export async function sync17TrackBuyer(
-  trackingNumbers: string[],
-  email: string,
-  pass: string
-): Promise<CarrierWebhookUpdate[]> {
-  if (trackingNumbers.length === 0) return [];
-
-  if (!cachedCookies || Date.now() - lastLoginTimeMs > SESSION_TTL_MS) {
-    await login17TrackBuyer(email, pass);
-  }
-  const cookies = cachedCookies!;
-
-  // 1. Fetch current active packages in 17TRACK account
-  const listRes = await call17TrackBuyerOrderApi(
-    'GetTrackInfoList',
-    { IsArchived: false, Page: 1, PerPage: 50 },
-    cookies
-  );
-
-  const items: any[] = typeof listRes.Json === 'string' ? JSON.parse(listRes.Json) : listRes.Json ?? [];
-  const existingMap = new Map<string, any>();
-  for (const item of items) {
-    const code = String(item.FTrackNo || item.trackNo || item.number || '').trim();
-    if (code) existingMap.set(code, item);
-  }
-
-  // 2. Register any untracked packages
-  for (const num of trackingNumbers) {
-    if (!existingMap.has(num)) {
-      try {
-        const addRes = await call17TrackBuyerOrderApi('AddTrackNo', { TrackNos: [num] }, cookies);
-        if (addRes.Code === 0 || addRes.Code === -11010101) {
-          markPackageRegistered(num);
-          console.log(`[17TRACK] Added package ${num} to tracking list`);
-        } else {
-          console.warn(`[17TRACK] 17TRACK could not track ${num} (code ${addRes.Code}): moving to Misc`);
-          const pkgRow = getDb().prepare('SELECT id FROM packages WHERE tracking_number = ?').get(num) as { id: number } | undefined;
-          if (pkgRow) {
-            setPackageMisc(pkgRow.id, true);
-          }
-        }
-      } catch (err) {
-        console.warn(`[17TRACK] Could not add ${num}:`, err instanceof Error ? err.message : String(err));
-      }
-    } else {
-      markPackageRegistered(num);
-    }
-  }
-
-  // 3. Convert entries to CarrierWebhookUpdate
-  const updates: CarrierWebhookUpdate[] = [];
-  for (const [code, item] of existingMap.entries()) {
-    let lastEventText: string | undefined;
-    let latestLocation: string | undefined;
-    let lastEventTimeIso: string | undefined;
-    const checkpoints: TrackingCheckpoint[] = [];
-
-    if (item.FLastEvent) {
-      try {
-        const ev = typeof item.FLastEvent === 'string' ? JSON.parse(item.FLastEvent) : item.FLastEvent;
-        lastEventText = ev.z ? String(ev.z).trim() : undefined;
-        latestLocation = [ev.c, ev.d].filter(Boolean).join(', ') || undefined;
-        if (ev.a) {
-          lastEventTimeIso = new Date(ev.a).toISOString();
-        }
-        if (lastEventText) {
-          checkpoints.push({
-            timeIso: lastEventTimeIso || new Date().toISOString(),
-            description: lastEventText,
-            location: latestLocation,
-          });
-        }
-      } catch {
-        // Ignore json parse error
-      }
-    }
-
-    if (Array.isArray(item.FCheckpoints)) {
-      for (const cp of item.FCheckpoints.slice(0, 6)) {
-        const desc = String(cp.z || cp.description || '').trim();
-        if (desc) {
-          checkpoints.push({
-            timeIso: cp.a ? new Date(cp.a).toISOString() : String(cp.timeIso || ''),
-            description: desc,
-            location: [cp.c, cp.d].filter(Boolean).join(', ') || undefined,
-          });
-        }
-      }
-    }
-
-    const status = map17TrackStatus(item.FPackageState ?? item.state);
-    const update: CarrierWebhookUpdate = {
-      trackingNumber: code,
-      carrier: item.FFirstCarrierName || item.carrier || undefined,
-      status,
-      lastEventText,
-      latestLocation,
-      lastEventTimeIso,
-      eventsJson: checkpoints.length > 0 ? JSON.stringify(checkpoints) : undefined,
-      updatedAtIso: lastEventTimeIso || new Date().toISOString(),
-    };
-    updates.push(update);
-
-    // 4. Auto-archive delivered packages to keep slots under 40
-    if (status === 'delivered' && item.FTrackInfoId) {
-      try {
-        await call17TrackBuyerOrderApi('SetTrackArchived', { TrackInfoIds: [String(item.FTrackInfoId)] }, cookies);
-      } catch {
-        // Non-critical
-      }
-    }
-  }
-
-  return updates;
-}
-
 /**
- * Fallback Developer API method (when SEVENTEENTRACK_KEY is provided)
- */
-export async function fetch17TrackStatus(
-  trackingNumbers: string[],
-  apiKey: string
-): Promise<CarrierWebhookUpdate[]> {
-  if (!apiKey || trackingNumbers.length === 0) return [];
-  const results: CarrierWebhookUpdate[] = [];
-  const cleanNumbers = trackingNumbers.map((n) => n.trim()).filter(Boolean);
-
-  try {
-    const regRes = await fetch('https://api.17track.net/track/v2.2/register', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', '17token': apiKey },
-      body: JSON.stringify(cleanNumbers.map((num) => ({ number: num }))),
-      signal: AbortSignal.timeout(10_000),
-    });
-
-    if (regRes.ok) {
-      await sleep(5000);
-    }
-
-    const trackRes = await fetch('https://api.17track.net/track/v2.2/gettrackinfo', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', '17token': apiKey },
-      body: JSON.stringify(cleanNumbers.map((num) => ({ number: num }))),
-      signal: AbortSignal.timeout(10_000),
-    });
-
-    if (!trackRes.ok) return [];
-    const data = (await trackRes.json()) as { data?: { accepted?: any[] } };
-    const accepted = data.data?.accepted || [];
-    for (const item of accepted) {
-      const parsedUpdate = extract17TrackUpdate(item);
-      if (parsedUpdate) results.push(parsedUpdate);
-    }
-  } catch (err) {
-    console.warn('[17TRACK] API query failed:', err instanceof Error ? err.message : String(err));
-  }
-  return results;
-}
-
-/**
- * Checks all active packages against 17TRACK and updates SQLite.
- */
-export async function syncCarrierStatuses(): Promise<{ checked: number; updated: number }> {
-  const activePackages = getActiveTrackedPackages();
-  const codes = activePackages
-    .map((p) => p.tracking_number.trim())
-    .filter(Boolean);
-
-  if (codes.length === 0) {
-    return { checked: 0, updated: 0 };
-  }
-
-  const email = process.env.SEVENTEENTRACK_EMAIL;
-  const pass = process.env.SEVENTEENTRACK_PASSWORD;
-  const apiKey = process.env.SEVENTEENTRACK_KEY || process.env.TRACK17_KEY;
-
-  let updates: CarrierWebhookUpdate[] = [];
-
-  if (email && pass) {
-    try {
-      updates = await sync17TrackBuyer(codes, email, pass);
-    } catch (err) {
-      console.warn('[17TRACK] Consumer account sync failed:', err instanceof Error ? err.message : String(err));
-    }
-  } else if (apiKey) {
-    updates = await fetch17TrackStatus(codes, apiKey);
-  } else {
-    console.info('[CARRIER] No 17TRACK credentials configured (set SEVENTEENTRACK_EMAIL and SEVENTEENTRACK_PASSWORD in .env).');
-    return { checked: codes.length, updated: 0 };
-  }
-
-  let updatedCount = 0;
-  for (const u of updates) {
-    if (updatePackageFromCarrier(u)) {
-      updatedCount++;
-    }
-  }
-
-  return { checked: codes.length, updated: updatedCount };
-}
-
-/**
- * Rehydrates packages from the user's 17TRACK account on cold start.
- * Parses "[Merchant] Item Summary" remarks and populates the local/in-memory SQLite database.
+ * Cold start on an empty database (e.g. Render free tier): rebuilds packages from the 17TRACK
+ * account, taking merchant and items from the "[Merchant] Item" remark.
  */
 export async function rehydrateFrom17Track(): Promise<{ rehydrated: number }> {
-  const email = process.env.SEVENTEENTRACK_EMAIL;
-  const pass = process.env.SEVENTEENTRACK_PASSWORD;
-
-  if (!email || !pass) {
-    return { rehydrated: 0 };
-  }
+  const creds = credentials();
+  if (!creds) return { rehydrated: 0 };
 
   try {
-    if (!cachedCookies || Date.now() - lastLoginTimeMs > SESSION_TTL_MS) {
-      await login17TrackBuyer(email, pass);
-    }
-    const cookies = cachedCookies!;
-
-    const activeRes = await call17TrackBuyerOrderApi(
-      'GetTrackInfoList',
-      { IsArchived: false, Page: 1, PerPage: 50 },
-      cookies
-    );
-    const activeItems: any[] = typeof activeRes.Json === 'string' ? JSON.parse(activeRes.Json) : activeRes.Json ?? [];
-    activeItems.forEach((it) => {
-      it._isArchived = false;
-    });
-
-    let archivedItems: any[] = [];
+    const cookies = await ensureSession(creds.email, creds.pass);
+    const active = (await listTracks(cookies, false)).map((item) => ({ item, archived: false }));
+    let archived: Array<{ item: TrackItem; archived: boolean }> = [];
     try {
-      const archRes = await call17TrackBuyerOrderApi(
-        'GetTrackInfoList',
-        { IsArchived: true, Page: 1, PerPage: 50 },
-        cookies
-      );
-      archivedItems = typeof archRes.Json === 'string' ? JSON.parse(archRes.Json) : archRes.Json ?? [];
-      archivedItems.forEach((it) => {
-        it._isArchived = true;
-      });
+      archived = (await listTracks(cookies, true)).map((item) => ({ item, archived: true }));
     } catch {
-      // Ignore archived fetch error
+      // Active packages are enough to recover from
     }
 
-    const allItems = [...activeItems, ...archivedItems];
-    const db = getDb();
-    let rehydratedCount = 0;
-
-    for (const item of allItems) {
-      const trackNo = String(item.FTrackNo || item.trackNo || item.number || '').trim();
-      if (!trackNo) continue;
-
-      const existing = db
-        .prepare('SELECT id FROM packages WHERE tracking_number = ? LIMIT 1')
-        .get(trackNo) as { id: number } | undefined;
-
-      let lastEventText: string | undefined;
-      let latestLocation: string | undefined;
-      let lastEventTimeIso: string | undefined;
-      const checkpoints: TrackingCheckpoint[] = [];
-
-      if (item.FLastEvent) {
-        try {
-          const ev = typeof item.FLastEvent === 'string' ? JSON.parse(item.FLastEvent) : item.FLastEvent;
-          lastEventText = ev.z ? String(ev.z).trim() : undefined;
-          latestLocation = [ev.c, ev.d].filter(Boolean).join(', ') || undefined;
-          if (ev.a) {
-            lastEventTimeIso = new Date(ev.a).toISOString();
-          }
-          if (lastEventText) {
-            checkpoints.push({
-              timeIso: lastEventTimeIso || new Date().toISOString(),
-              description: lastEventText,
-              location: latestLocation,
-            });
-          }
-        } catch {}
-      }
-
-      const isArchived = Boolean(item._isArchived);
-      const status = isArchived ? 'delivered' : map17TrackStatus(item.FPackageState ?? item.state);
-      const carrier = item.FFirstCarrierName || item.carrier || null;
-
-      // Parse remark: "[Merchant] Item Summary"
-      const remarkStr = String(item.FRemark || '').trim();
-      const match = remarkStr.match(/^\[([^\]]+)\]\s*(.*)$/);
-      const merchant = match ? match[1].trim() : (remarkStr ? 'Online Order' : null);
-      const itemSummary = match ? match[2].trim() : (remarkStr || null);
-
-      if (!existing) {
-        db.prepare(`
-          INSERT INTO packages (
-            tracking_number, carrier, merchant, item_summary, status,
-            status_rank, latest_location, last_event_text, last_event_time_iso,
-            events_json, tracker_registered, is_misc, updated_at_iso
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?)
-        `).run(
-          trackNo,
-          carrier,
-          merchant,
-          itemSummary,
-          status,
-          status === 'delivered' ? 4 : status === 'out_for_delivery' ? 3 : 2,
-          latestLocation || null,
-          lastEventText || null,
-          lastEventTimeIso || null,
-          checkpoints.length > 0 ? JSON.stringify(checkpoints) : null,
-          lastEventTimeIso || new Date().toISOString()
-        );
-        rehydratedCount++;
+    let rehydrated = 0;
+    for (const { item, archived: isArchived } of [...active, ...archived]) {
+      if (!trackNo(item)) continue;
+      const update = parseTrackItem(item, { archived: isArchived });
+      const state = trackState(item);
+      if (hasPackageWithTracking(update.trackingNumber)) {
+        // An item without a 17TRACK result carries no status worth applying
+        if (isArchived || state === 'tracked') updatePackageFromCarrier(update);
       } else {
-        updatePackageFromCarrier({
-          trackingNumber: trackNo,
-          carrier: carrier || undefined,
-          status,
-          lastEventText,
-          latestLocation,
-          lastEventTimeIso,
-          eventsJson: checkpoints.length > 0 ? JSON.stringify(checkpoints) : undefined,
-          updatedAtIso: lastEventTimeIso || new Date().toISOString(),
-        });
+        insertFromCarrier(update, parseRemark(item.FRemark));
+        if (!isArchived && state === 'invalid') markMiscByTracking(update.trackingNumber);
+        rehydrated++;
       }
     }
 
-    if (rehydratedCount > 0) {
-      console.log(`[17TRACK] Rehydrated ${rehydratedCount} packages from 17TRACK cloud account.`);
+    if (rehydrated > 0) {
+      console.log(`[17TRACK] Rehydrated ${rehydrated} packages from 17TRACK cloud account.`);
     }
-    return { rehydrated: rehydratedCount };
+    return { rehydrated };
   } catch (err) {
     console.warn('[17TRACK] Rehydration failed:', err instanceof Error ? err.message : String(err));
     return { rehydrated: 0 };

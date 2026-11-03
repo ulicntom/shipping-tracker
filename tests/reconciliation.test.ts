@@ -331,20 +331,20 @@ test('deduplicateExistingPackages merges duplicate packages sharing tracking num
 
   // Row 1: Shipping confirmation with tracking and truncated 19-digit prefix order ID
   db.prepare(`
-    INSERT INTO packages (tracking_number, order_id, merchant, status, status_rank, item_summary)
-    VALUES ('CE471904212DE', '0720009032610192351', 'UNIQLO', 'out_for_delivery', 3, '2x Colorful Socks, 1x Half-Zip Pullover')
+    INSERT INTO packages (tracking_number, order_id, merchant, status, item_summary)
+    VALUES ('CE471904212DE', '0720009032610192351', 'UNIQLO', 'out_for_delivery', '2x Colorful Socks, 1x Half-Zip Pullover')
   `).run();
 
   // Row 2: Delivery email with full order ID but no tracking
   db.prepare(`
-    INSERT INTO packages (order_id, merchant, status, status_rank, item_summary)
-    VALUES ('0720009032610192351-3649415', 'UNIQLO', 'delivered', 4, 'Your order has been delivered')
+    INSERT INTO packages (order_id, merchant, status, item_summary)
+    VALUES ('0720009032610192351-3649415', 'UNIQLO', 'delivered', 'Your order has been delivered')
   `).run();
 
   // Row 3: Legacy email with earlier 18-digit truncated order ID
   db.prepare(`
-    INSERT INTO packages (order_id, merchant, status, status_rank, item_summary)
-    VALUES ('072000903261019235', 'UNIQLO', 'shipped', 2, 'Thank you for your UNIQLO purchase!')
+    INSERT INTO packages (order_id, merchant, status, item_summary)
+    VALUES ('072000903261019235', 'UNIQLO', 'shipped', 'Thank you for your UNIQLO purchase!')
   `).run();
 
   // Before deduplication: 3 rows
@@ -587,4 +587,82 @@ test('extractWithRegex extracts true sender from courier delivery email without 
   assert.notStrictEqual(glsEmail.merchant, 'Alza');
   assert.strictEqual(glsEmail.status, 'shipped');
   assert.strictEqual(glsEmail.lastEventText, 'Připraveno k vyzvednutí v AlzaBoxu');
+});
+
+test('reconcilePackage matches tracking numbers case-insensitively', () => {
+  const first = reconcilePackage({
+    threadId: 'th-case-1',
+    messageId: 'msg-case-1',
+    receivedAtIso: '2026-10-20T10:00:00.000Z',
+    shipment: { isShipping: true, trackingNumber: 'LR296447985NL', merchant: 'AliExpress', status: 'shipped' },
+  });
+  const second = reconcilePackage({
+    threadId: 'th-case-2',
+    messageId: 'msg-case-2',
+    receivedAtIso: '2026-10-21T10:00:00.000Z',
+    shipment: { isShipping: true, trackingNumber: 'lr296447985nl', itemSummary: 'Baseus charger', status: 'shipped' },
+  });
+  assert.strictEqual(second.id, first.id);
+  assert.strictEqual(getAllPackages().length, 1);
+});
+
+test('reconcilePackage joins a truncated long order ID to the full one and keeps the full ID', () => {
+  const tracked = reconcilePackage({
+    threadId: 'th-uq-ship',
+    messageId: 'msg-uq-ship',
+    receivedAtIso: '2026-10-21T10:00:00.000Z',
+    shipment: {
+      isShipping: true,
+      trackingNumber: 'CE471904212DE',
+      orderId: '0720009032610192351',
+      merchant: 'UNIQLO',
+      status: 'shipped',
+    },
+  });
+  const delivered = reconcilePackage({
+    threadId: 'th-uq-done',
+    messageId: 'msg-uq-done',
+    receivedAtIso: '2026-10-23T10:00:00.000Z',
+    shipment: {
+      isShipping: true,
+      orderId: '0720009032610192351-3649415',
+      merchant: 'UNIQLO',
+      status: 'ordered',
+      lastEventText: 'Your order has been delivered',
+    },
+  });
+  assert.strictEqual(delivered.id, tracked.id);
+  assert.strictEqual(delivered.orderId, '0720009032610192351-3649415');
+  assert.strictEqual(delivered.status, 'shipped', 'emails never change status');
+  assert.strictEqual(getAllPackages().length, 1);
+});
+
+test('untracked emails in one thread with different order IDs stay separate', () => {
+  const a = reconcilePackage({
+    threadId: 'th-shared',
+    messageId: 'msg-shared-1',
+    receivedAtIso: '2026-10-21T10:00:00.000Z',
+    shipment: { isShipping: true, orderId: 'ORDER-11111', merchant: 'IKEA', status: 'ordered' },
+  });
+  const b = reconcilePackage({
+    threadId: 'th-shared',
+    messageId: 'msg-shared-2',
+    receivedAtIso: '2026-10-22T10:00:00.000Z',
+    shipment: { isShipping: true, orderId: 'ORDER-22222', merchant: 'IKEA', status: 'ordered' },
+  });
+  assert.notStrictEqual(a.id, b.id);
+  assert.strictEqual(getAllPackages().length, 2);
+});
+
+test('deduplicateExistingPackages never lets an exception outrank delivered', () => {
+  const db = getDb();
+  db.prepare("INSERT INTO packages (tracking_number, merchant, status) VALUES ('CE111111111DE', 'UNIQLO', 'delivered')").run();
+  db.prepare("INSERT INTO packages (order_id, tracking_number, merchant, status) VALUES ('UQ-123456', 'ce111111111de', 'UNIQLO', 'exception')").run();
+
+  deduplicateExistingPackages();
+
+  const all = getAllPackages();
+  assert.strictEqual(all.length, 1);
+  assert.strictEqual(all[0].status, 'delivered');
+  assert.strictEqual(all[0].orderId, 'UQ-123456');
 });

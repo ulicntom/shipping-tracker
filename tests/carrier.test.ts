@@ -1,6 +1,6 @@
 import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert';
-import { initDb, closeDb, reconcilePackage, getAllPackages, format17TrackRemark, getDb } from '../src/db.ts';
+import { initDb, closeDb, reconcilePackage, getAllPackages, getDb } from '../src/db.ts';
 import {
   rsaEncryptPassword,
   login17TrackBuyer,
@@ -9,6 +9,7 @@ import {
   reset17TrackBuyerSession,
   importDbPackagesTo17Track,
   rehydrateFrom17Track,
+  format17TrackRemark,
 } from '../src/carrier.ts';
 
 const originalFetch = globalThis.fetch;
@@ -92,7 +93,8 @@ test('sync17TrackBuyer registers untracked packages, parses updates, and archive
             FTrackInfoId: 'id-yt263',
             FTrackNo: 'YT2630200704530542',
             FPackageState: 10,
-            FFirstCarrierName: 'YunExpress',
+            FFirstCarrier: 190008,
+            FTrackStateType: 2,
             FLastEvent: JSON.stringify({
               z: 'Departed from facility',
               a: '2026-10-30T10:00:00Z',
@@ -104,7 +106,8 @@ test('sync17TrackBuyer registers untracked packages, parses updates, and archive
             FTrackInfoId: 'id-dr463',
             FTrackNo: 'DR4631417236E',
             FPackageState: 40,
-            FFirstCarrierName: 'Česká pošta',
+            FFirstCarrier: 3221,
+            FTrackStateType: 2,
             FLastEvent: JSON.stringify({
               z: 'Delivered to address',
               a: '2026-10-31T14:30:00Z',
@@ -153,13 +156,62 @@ test('sync17TrackBuyer registers untracked packages, parses updates, and archive
 
   const drUpdate = updates.find((u) => u.trackingNumber === 'DR4631417236E');
   assert.ok(drUpdate);
-  assert.strictEqual(drUpdate.carrier, 'Česká pošta');
+  assert.strictEqual(drUpdate.carrier, 'Czech Post');
   assert.strictEqual(drUpdate.status, 'delivered');
 
   // Assert delivered package was archived with TrackInfoIds array
   const archiveCall = apiCalls.find((c) => c.method === 'SetTrackArchived');
   assert.ok(archiveCall);
   assert.deepStrictEqual(archiveCall.param.TrackInfoIds, ['id-dr463']);
+});
+
+test('sync17TrackBuyer moves invalid numbers to Misc and skips items 17TRACK is still searching', async () => {
+  const track = (trackingNumber: string, threadId: string) =>
+    reconcilePackage({
+      threadId,
+      messageId: `msg-${threadId}`,
+      receivedAtIso: '2026-11-01T10:00:00Z',
+      shipment: { isShipping: true, trackingNumber, merchant: 'Alza.cz', status: 'shipped' },
+    });
+  track('4037624946', 'th-invalid');
+  track('LR296447985NL', 'th-searching');
+  // An old handover code that went invalid must not move its package (primary is DR463...)
+  track('DR4631417236E', 'th-primary');
+
+  const apiCalls: string[] = [];
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url.includes('sign-in-by-password')) {
+      const headers = new Headers();
+      headers.append('set-cookie', 'session=abc123; Path=/');
+      return new Response(JSON.stringify({ code: 0 }), { status: 200, headers });
+    }
+    const body = JSON.parse(String(init?.body ?? '{}'));
+    apiCalls.push(body.method);
+    if (body.method === 'GetTrackInfoList') {
+      const items = [
+        // Real shape of an invalid entry: carrier not detected, candidates listed, no state
+        { FTrackInfoId: 'id-inv', FTrackNo: '4037624946', FTrackStateType: 0, FFirstCarrier: 0, FFirstCarrierOptions: '[100001, 100002]', FLastEvent: '' },
+        { FTrackInfoId: 'id-old', FTrackNo: 'AP00100104770983', FTrackStateType: 0, FLastEvent: '' },
+        { FTrackInfoId: 'id-srch', FTrackNo: 'LR296447985NL', FTrackStateType: 2, FFirstCarrier: 14044, FLastEvent: '' },
+        { FTrackInfoId: 'id-dr', FTrackNo: 'DR4631417236E', FTrackStateType: 2, FPackageState: 10, FFirstCarrier: 190625, FSecondCarrier: 3221, FLastEvent: '' },
+      ];
+      return new Response(JSON.stringify({ Code: 0, Json: items }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ Code: 0 }), { status: 200 });
+  };
+
+  const updates = await sync17TrackBuyer(['4037624946', 'LR296447985NL', 'DR4631417236E'], 'user@test.com', 'secret');
+
+  assert.deepStrictEqual(updates.map((u) => u.trackingNumber), ['DR4631417236E']);
+  assert.strictEqual(updates[0].carrier, 'AliExpress → Czech Post');
+  assert.ok(!apiCalls.includes('AddTrackNo'));
+  assert.ok(!apiCalls.includes('SetTrackArchived'));
+
+  const byTracking = new Map(getAllPackages().map((p) => [p.trackingNumber, p]));
+  assert.strictEqual(byTracking.get('4037624946')?.isMisc, true);
+  assert.strictEqual(byTracking.get('LR296447985NL')?.isMisc, false);
+  assert.strictEqual(byTracking.get('DR4631417236E')?.isMisc, false);
 });
 
 test('format17TrackRemark formats clean labels and enforces 200 character limit', () => {
@@ -224,7 +276,7 @@ test('importDbPackagesTo17Track registers, tags remarks, archives delivered, and
       status: 'shipped',
     },
   });
-  getDb().prepare("UPDATE packages SET status = 'delivered', status_rank = 4 WHERE id = ?").run(pkg2.id!);
+  getDb().prepare("UPDATE packages SET status = 'delivered' WHERE id = ?").run(pkg2.id!);
 
   const apiCalls: Array<{ method: string; param: any }> = [];
 
@@ -293,8 +345,8 @@ test('importDbPackagesTo17Track registers, tags remarks, archives delivered, and
   // Verify trackerRegistered is 1 in SQLite
   const allPkgs = getAllPackages();
   assert.strictEqual(allPkgs.length, 2);
-  assert.strictEqual(allPkgs[0].trackerRegistered, 1);
-  assert.strictEqual(allPkgs[1].trackerRegistered, 1);
+  assert.strictEqual(allPkgs[0].trackerRegistered, true);
+  assert.strictEqual(allPkgs[1].trackerRegistered, true);
 });
 
 test('syncCarrierStatuses updates active packages from 17TRACK consumer account', async () => {
@@ -327,7 +379,8 @@ test('syncCarrierStatuses updates active packages from 17TRACK consumer account'
         {
           FTrackNo: 'YT2630200704530542',
           FPackageState: 30, // Out for delivery
-          FFirstCarrierName: 'YunExpress',
+          FFirstCarrier: 190008,
+            FTrackStateType: 2,
           FLastEvent: JSON.stringify({
             z: 'Out for delivery with courier',
             a: '2026-10-25T08:00:00Z',
@@ -376,7 +429,8 @@ test('rehydrateFrom17Track restores packages and remarks into empty database on 
               {
                 FTrackNo: 'ACTIVE_123',
                 FRemark: '[MCHOSE] L7 Wireless Mouse',
-                FFirstCarrierName: 'YunExpress',
+                FFirstCarrier: 190008,
+            FTrackStateType: 2,
                 FPackageState: 10,
                 FLastEvent: JSON.stringify({
                   z: 'In transit',
@@ -384,6 +438,7 @@ test('rehydrateFrom17Track restores packages and remarks into empty database on 
                   c: 'Shenzhen',
                 }),
               },
+              { FTrackNo: 'INVALID_789', FRemark: '[Alza.cz] Kabel', FTrackStateType: 0, FLastEvent: '' },
             ],
           }),
           { status: 200 }
@@ -397,9 +452,12 @@ test('rehydrateFrom17Track restores packages and remarks into empty database on 
               {
                 FTrackNo: 'ARCHIVED_456',
                 FRemark: '[Uniqlo] Socks & Pants',
-                FFirstCarrierName: 'DHL',
+                FFirstCarrier: 7041,
+                FTrackStateType: 2,
                 FPackageState: 40,
               },
+              // Archived by an import because SQLite had it delivered; 17TRACK never tracked it
+              { FTrackNo: 'ARCHIVED_UNTRACKED', FRemark: '[GTS Alive s.r.o.] balík', FTrackStateType: 0, FPackageState: 0 },
             ],
           }),
           { status: 200 }
@@ -411,10 +469,10 @@ test('rehydrateFrom17Track restores packages and remarks into empty database on 
   };
 
   const res = await rehydrateFrom17Track();
-  assert.strictEqual(res.rehydrated, 2);
+  assert.strictEqual(res.rehydrated, 4);
 
   const pkgs = getAllPackages();
-  assert.strictEqual(pkgs.length, 2);
+  assert.strictEqual(pkgs.length, 4);
 
   const activePkg = pkgs.find((p) => p.trackingNumber === 'ACTIVE_123');
   assert.ok(activePkg);
@@ -429,4 +487,13 @@ test('rehydrateFrom17Track restores packages and remarks into empty database on 
   assert.strictEqual(archivedPkg.merchant, 'Uniqlo');
   assert.strictEqual(archivedPkg.itemSummary, 'Socks & Pants');
   assert.strictEqual(archivedPkg.status, 'delivered');
+  assert.strictEqual(archivedPkg.carrier, 'DHL Paket');
+
+  // Archived means "this app considered it delivered", even without a 17TRACK result
+  assert.strictEqual(pkgs.find((p) => p.trackingNumber === 'ARCHIVED_UNTRACKED')?.status, 'delivered');
+
+  // An active number 17TRACK can't track comes back as a Misc order
+  const invalidPkg = pkgs.find((p) => p.trackingNumber === 'INVALID_789');
+  assert.strictEqual(invalidPkg?.isMisc, true);
+  assert.strictEqual(invalidPkg?.merchant, 'Alza.cz');
 });

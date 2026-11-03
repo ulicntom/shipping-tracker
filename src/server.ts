@@ -696,7 +696,7 @@ function renderDashboardHtml(packages: PackageRecord[]): string {
             const id = btn.getAttribute('data-id');
             const name = btn.getAttribute('data-name') || 'Package';
             const choice = prompt(
-              'Revert "' + name + '" (#' + id + ') to status:\n1 = shipped (default)\n2 = out_for_delivery\n3 = ordered',
+              'Revert "' + name + '" (#' + id + ') to status:\\n1 = shipped (default)\\n2 = out_for_delivery\\n3 = ordered',
               'shipped'
             );
             if (choice === null) return;

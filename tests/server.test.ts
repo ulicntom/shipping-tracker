@@ -1,5 +1,6 @@
 import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert';
+import vm from 'node:vm';
 import type { AddressInfo } from 'node:net';
 import { createServer } from '../src/server.ts';
 import { getCarrierTrackingUrl } from '../src/extractor.ts';
@@ -70,6 +71,21 @@ test('GET / renders dashboard with packages', async () => {
   assert.ok(html.includes('1Z9999999999999999'));
   assert.ok(html.includes('Amazon'));
   assert.ok(html.includes('UPS'));
+});
+
+test('GET / renders syntactically valid client-side scripts', async () => {
+  const res = await fetch(`${baseUrl}/`);
+  assert.strictEqual(res.status, 200);
+  const html = await res.text();
+
+  const scriptMatches = [...html.matchAll(/<script[\s\S]*?>([\s\S]*?)<\/script>/gi)];
+  assert.ok(scriptMatches.length > 0, 'Expected at least one <script> tag in dashboard');
+
+  for (const [fullTag, scriptContent] of scriptMatches) {
+    assert.doesNotThrow(() => {
+      new vm.Script(scriptContent);
+    }, `Script syntax error in: ${fullTag.slice(0, 100)}...`);
+  }
 });
 
 test('GET /api/packages returns JSON array', async () => {

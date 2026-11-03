@@ -5,7 +5,6 @@ dist/
 *.sqlite-shm
 *.sqlite-journal
 *.backup
-docs/
 .env
 .env.*
 !.env.example

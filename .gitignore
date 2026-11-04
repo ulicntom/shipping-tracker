@@ -1,5 +1,6 @@
 node_modules/
 dist/
+.scratch/
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm

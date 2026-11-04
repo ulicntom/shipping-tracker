@@ -6,6 +6,7 @@ const GEMINI_BATCH_SIZE = 5;
 const GEMINI_MAX_RETRIES = 3;
 const GEMINI_TIMEOUT_MS = 60_000;
 const MIN_GEMINI_INTERVAL_MS = 4_200;
+export const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash';
 let lastGeminiCallMs = 0;
 
 /**
@@ -138,7 +139,7 @@ export async function extractBatchWithGemini(
 
   const results = new Map<string, BatchExtractionResult>();
   const failed = new Set<string>();
-  const model = process.env.GEMINI_MODEL ?? 'gemini-3.5-flash';
+  const model = process.env.GEMINI_MODEL ?? DEFAULT_GEMINI_MODEL;
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
 
   for (let i = 0; i < emails.length; i += GEMINI_BATCH_SIZE) {

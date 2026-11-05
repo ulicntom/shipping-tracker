@@ -888,3 +888,91 @@ test('remarks round-trip through a cold start without mangling items, orders or 
   assert.deepStrictEqual(got(4), { merchant: null, itemSummary: 'Socks', orderId: '0720009032610192351' });
   assert.strictEqual(byCode['LEGACY00001'].orderId, '102456', 'old "Order #…" labels still parse');
 });
+
+test('a failed list call reports an error and leaves packages alone instead of moving them to Misc', async () => {
+  process.env.SEVENTEENTRACK_EMAIL = 'test@example.com';
+  process.env.SEVENTEENTRACK_PASSWORD = 'password123';
+  reconcilePackage({
+    threadId: 'th-fail',
+    messageId: 'm-fail',
+    receivedAtIso: '2026-11-01T10:00:00Z',
+    shipment: { isShipping: true, trackingNumber: 'YT2630200704530542', merchant: 'MCHOSE', status: 'shipped' },
+  });
+
+  const methods: string[] = [];
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url.includes('sign-in-by-password')) {
+      const headers = new Headers();
+      headers.append('set-cookie', 'session=abc123; Path=/');
+      return new Response(JSON.stringify({ code: 0 }), { status: 200, headers });
+    }
+    const body = JSON.parse(String(init?.body ?? '{}'));
+    methods.push(body.method);
+    // An expired session: HTTP 200, non-zero code, no Json
+    if (body.method === 'GetTrackInfoList') return Response.json({ Code: -6, Message: 'Not logged in' });
+    return Response.json({ Code: 0, Json: {} });
+  };
+
+  const res = await syncCarrierStatuses();
+
+  assert.ok(res.error, 'the carrier stage must report the failure to its caller');
+  assert.match(res.error!, /code -6/);
+  assert.strictEqual(res.updated, 0);
+  assert.ok(!methods.includes('AddTrackNo'), 'an empty list must not be read as "this code is missing"');
+
+  const [pkg] = getAllPackages();
+  assert.strictEqual(pkg.isMisc, false, 'a failed list call must never move a tracked package to Misc');
+  assert.strictEqual(pkg.status, 'shipped');
+});
+
+test('17TRACK repeating the data we already have counts as no change', async () => {
+  process.env.SEVENTEENTRACK_EMAIL = 'test@example.com';
+  process.env.SEVENTEENTRACK_PASSWORD = 'password123';
+  reconcilePackage({
+    threadId: 'th-stale',
+    messageId: 'm-stale',
+    receivedAtIso: '2026-11-01T10:00:00Z',
+    shipment: { isShipping: true, trackingNumber: 'YT2630200704530542', merchant: 'MCHOSE', status: 'shipped' },
+  });
+
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url.includes('sign-in-by-password')) {
+      const headers = new Headers();
+      headers.append('set-cookie', 'session=abc123; Path=/');
+      return new Response(JSON.stringify({ code: 0 }), { status: 200, headers });
+    }
+    const body = JSON.parse(String(init?.body ?? '{}'));
+    if (body.method === 'GetTrackInfoList') {
+      return Response.json({
+        Code: 0,
+        Json: body.param.IsArchived
+          ? []
+          : [
+              {
+                FTrackInfoId: 'id-yt',
+                FTrackNo: 'YT2630200704530542',
+                FTrackStateType: 2,
+                FPackageState: 10,
+                FLastEvent: JSON.stringify({ z: 'Arrived at sort facility', a: '2026-11-01 02:59', c: 'LIEGE, AVALON, BE' }),
+              },
+            ],
+      });
+    }
+    return Response.json({ Code: 0, Json: {} });
+  };
+
+  const first = await syncCarrierStatuses();
+  assert.strictEqual(first.updated, 1, 'the first sync writes the event');
+  assert.strictEqual(first.error, undefined);
+
+  // Same snapshot again: 17TRACK has not re-queried the carrier
+  const second = await syncCarrierStatuses();
+  assert.strictEqual(second.updated, 0, 'an identical snapshot must not be counted as an update');
+  assert.strictEqual(second.checked, 1, 'the code was still checked');
+
+  const [pkg] = getAllPackages();
+  assert.strictEqual(pkg.latestLocation, 'LIEGE, AVALON, BE');
+  assert.strictEqual(pkg.lastEventText, 'Arrived at sort facility');
+});

@@ -773,15 +773,28 @@ export function markPackageRegistered(trackingNumber: string): void {
 // Carrier (17TRACK) updates
 // ---------------------------------------------------------------------------
 
+/** Row fields a carrier update may change. `updated_at_iso` is excluded: it advances on every
+ *  sync for a package without a carrier event time, which would make each one look like a change. */
+const CARRIER_FIELDS = [
+  'carrier',
+  'status',
+  'latest_location',
+  'last_event_text',
+  'last_event_time_iso',
+  'events_json',
+  'estimated_delivery_iso',
+] as const satisfies ReadonlyArray<keyof PackageRow>;
+
 /**
- * Applies a live carrier update. 17TRACK is authoritative for status, except that a delivered
- * package is never moved back to an in-transit status (only the user can revert it).
+ * Applies a live carrier update, reporting whether it moved anything. `unmatched` means no package
+ * owns this code as its main number; `unchanged` means 17TRACK sent the data we already had, which
+ * is what a stale upstream snapshot looks like.
  */
-export function updatePackageFromCarrier(update: CarrierWebhookUpdate): boolean {
+export function applyCarrierUpdate(update: CarrierWebhookUpdate): 'unmatched' | 'unchanged' | 'changed' {
   const existing = findByTracking(update.trackingNumber);
-  if (!existing) return false;
+  if (!existing) return 'unmatched';
   // An earlier/alternate code (e.g. the export leg after a handover) must not drive the package
-  if (existing.tracking_number?.trim().toUpperCase() !== update.trackingNumber.trim().toUpperCase()) return false;
+  if (existing.tracking_number?.trim().toUpperCase() !== update.trackingNumber.trim().toUpperCase()) return 'unmatched';
 
   const status = existing.status === 'delivered' ? 'delivered' : update.status;
   getDb().prepare(`
@@ -806,7 +819,14 @@ export function updatePackageFromCarrier(update: CarrierWebhookUpdate): boolean 
     update.updatedAtIso ?? new Date().toISOString(),
     existing.id
   );
-  return true;
+
+  const after = getRow(existing.id);
+  return CARRIER_FIELDS.some((field) => existing[field] !== after?.[field]) ? 'changed' : 'unchanged';
+}
+
+/** Whether a package owns this code as its main tracking number (the update was applied). */
+export function updatePackageFromCarrier(update: CarrierWebhookUpdate): boolean {
+  return applyCarrierUpdate(update) !== 'unmatched';
 }
 
 /** Inserts a package known only from the 17TRACK account (cold-start rehydration). */

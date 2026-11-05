@@ -17,6 +17,8 @@ export interface SyncResult {
   ingested: number;
   reconciled: number;
   carrierUpdates?: number;
+  /** Set when the 17TRACK stage failed; emails were still ingested and reconciled. */
+  carrierError?: string;
 }
 
 /** Shipments for one email from Gemini's answer: none when it says "not shipping". */
@@ -176,10 +178,16 @@ export async function syncPipeline(): Promise<SyncResult> {
 
     const carrierRes = await syncCarrierStatuses();
 
-    console.log(
-      `[SYNC] Completed! Reconciled ${reconciled} email updates, ${carrierRes.updated} carrier status updates.`
-    );
-    return { ingested: emails.length, reconciled, carrierUpdates: carrierRes.updated };
+    if (carrierRes.error) {
+      console.warn(
+        `[SYNC] Incomplete: reconciled ${reconciled} email updates, but the 17TRACK stage failed (${carrierRes.error}). Live statuses are unchanged since the last successful sync.`
+      );
+    } else {
+      console.log(
+        `[SYNC] Completed! Reconciled ${reconciled} email updates, ${carrierRes.updated} carrier status changes.`
+      );
+    }
+    return { ingested: emails.length, reconciled, carrierUpdates: carrierRes.updated, carrierError: carrierRes.error };
   } finally {
     isSyncing = false;
   }

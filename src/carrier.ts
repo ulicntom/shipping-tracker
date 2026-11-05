@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type { CarrierWebhookUpdate, PackageRecord, PackageStatus, TrackingCheckpoint } from './types.ts';
 import {
+  applyCarrierUpdate,
   addAlternateTracking,
   setPackageMisc,
   deduplicateExistingPackages,
@@ -339,7 +340,15 @@ async function listTracks(cookies: string[], archived: boolean): Promise<TrackIt
   const all: TrackItem[] = [];
   for (let page = 1; page <= MAX_PAGES; page++) {
     const res = await call17TrackBuyerOrderApi('GetTrackInfoList', { IsArchived: archived, Page: page, PerPage: PAGE_SIZE }, cookies);
-    const items: TrackItem[] = typeof res.Json === 'string' ? JSON.parse(res.Json) : (res.Json ?? []);
+    // An expired session or a rate limit answers HTTP 200 with a non-zero code and no Json. Reading
+    // that as an empty account would move every tracked package to Misc, so fail the sync instead.
+    if (res.Code !== 0) {
+      throw new Error(
+        `17TRACK GetTrackInfoList (archived=${archived}, page ${page}) returned code ${res.Code}${res.Message ? `: ${res.Message}` : ''}`
+      );
+    }
+    const parsed = typeof res.Json === 'string' ? JSON.parse(res.Json) : res.Json;
+    const items: TrackItem[] = Array.isArray(parsed) ? parsed : [];
     all.push(...items);
     if (items.length < PAGE_SIZE) break;
   }
@@ -573,7 +582,7 @@ export async function sync17TrackBuyer(
 }
 
 /** Pulls live statuses for all active tracked packages from 17TRACK into SQLite. */
-export async function syncCarrierStatuses(): Promise<{ checked: number; updated: number }> {
+export async function syncCarrierStatuses(): Promise<{ checked: number; updated: number; error?: string }> {
   const codes = getTrackedPackages()
     .map((p) => (p.trackingNumber ?? '').trim())
     .filter(Boolean);
@@ -584,19 +593,35 @@ export async function syncCarrierStatuses(): Promise<{ checked: number; updated:
 
   const creds = credentials();
   if (!creds) {
-    console.info('[CARRIER] No 17TRACK credentials configured (set SEVENTEENTRACK_EMAIL and SEVENTEENTRACK_PASSWORD in .env).');
-    return { checked: codes.length, updated: 0 };
+    const error = 'No 17TRACK credentials configured (set SEVENTEENTRACK_EMAIL and SEVENTEENTRACK_PASSWORD in .env).';
+    console.info(`[CARRIER] ${error}`);
+    return { checked: codes.length, updated: 0, error };
   }
 
   let updates: CarrierWebhookUpdate[] = [];
   try {
     updates = await sync17TrackBuyer(codes, creds.email, creds.pass);
   } catch (err) {
-    console.warn('[17TRACK] Consumer account sync failed:', err instanceof Error ? err.message : String(err));
+    // The sync goes on (emails are already reconciled), but the caller must not report success
+    const error = err instanceof Error ? err.message : String(err);
+    console.warn('[17TRACK] Consumer account sync failed:', error);
+    return { checked: codes.length, updated: 0, error };
   }
 
-  const updated = updates.filter((u) => updatePackageFromCarrier(u)).length;
-  return { checked: codes.length, updated };
+  let changed = 0;
+  let unchanged = 0;
+  for (const update of updates) {
+    const result = applyCarrierUpdate(update);
+    if (result === 'changed') changed++;
+    else if (result === 'unchanged') unchanged++;
+  }
+
+  // "unchanged" is the normal quiet case, and also what a stale 17TRACK snapshot looks like:
+  // 17TRACK only re-queries the carrier on its own schedule, so our data can never be fresher.
+  if (updates.length > 0) {
+    console.log(`[17TRACK] ${updates.length} codes reported: ${changed} changed, ${unchanged} unchanged.`);
+  }
+  return { checked: codes.length, updated: changed };
 }
 
 export interface Import17TrackResult {

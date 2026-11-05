@@ -22,7 +22,10 @@ function renderTable(items: PackageRecord[], columns: Column[], emptyMsg: string
   const head = columns
     .map((c) => `<th${c.width ? ` style="width: ${c.width};"` : ''}>${c.header}</th>`)
     .join('');
-  const rows = items.map((pkg) => `<tr>${columns.map((c) => `<td>${c.cell(pkg)}</td>`).join('')}</tr>`).join('');
+  // data-label lets the narrow-screen CSS show each cell under its header instead of as a column
+  const rows = items
+    .map((pkg) => `<tr>${columns.map((c) => `<td data-label="${escapeHtml(c.header)}">${c.cell(pkg)}</td>`).join('')}</tr>`)
+    .join('');
   return `<table><thead><tr>${head}</tr></thead><tbody>${rows}</tbody></table>`;
 }
 
@@ -490,6 +493,37 @@ export function renderDashboardHtml(
               background: #3b1d1d;
             }
             .btn-del:hover { background: #4f1d1d; }
+          }
+
+          /* Phones: each row becomes a stacked block (Status + Merchant on top, then each cell under
+             its header label, actions last), so nothing ever scrolls sideways. */
+          @media (max-width: 720px) {
+            body { margin: 12px; }
+            header { flex-wrap: wrap; gap: 8px; }
+            header > div:last-child { flex-wrap: wrap; }
+            table, tbody, tr, td { display: block; }
+            table { border: 0; margin-bottom: 16px; }
+            thead { display: none; }
+            tr { border: 1px solid #ccc; padding: 6px 10px; margin-bottom: 10px; }
+            td { border: 0 !important; padding: 3px 0; overflow-wrap: anywhere; }
+            td::before {
+              content: attr(data-label);
+              display: block;
+              font-size: 0.72rem;
+              color: #777;
+            }
+            td:first-child, td:nth-child(2) { display: inline-block; padding-bottom: 4px; }
+            td:nth-child(2) { margin-left: 8px; }
+            td:first-child::before, td:nth-child(2)::before, td:last-child::before { content: none; }
+            td:last-child { padding-top: 6px; }
+            .times-cell { white-space: normal; }
+            .actions { flex-wrap: wrap; gap: 6px; }
+            .action-btn { font-size: 13px; padding: 7px 12px; min-height: 36px; }
+            button { min-height: 36px; }
+          }
+          @media (max-width: 720px) and (prefers-color-scheme: dark) {
+            tr { border-color: #3b3b3b; }
+            td::before { color: #888; }
           }
         </style>
       </head>

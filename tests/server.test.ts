@@ -80,6 +80,9 @@ test('GET / renders dashboard with packages', async () => {
   assert.ok(html.includes('1Z9999999999999999'));
   assert.ok(html.includes('Amazon'));
   assert.ok(html.includes('UPS'));
+  // Every cell carries its column header, which the phone layout shows as a label
+  assert.ok(html.includes('<td data-label="Tracking / Reference">'));
+  assert.ok(!html.includes('<td>'));
 });
 
 test('GET / renders syntactically valid client-side scripts', async () => {

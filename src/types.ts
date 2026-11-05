@@ -87,6 +87,8 @@ export interface PackageRecord {
   lastEventText?: string | null;
   lastEventTimeIso?: string | null;
   eventsJson?: string | null;
+  /** When the carrier was last queried (17TRACK's `FCompleteUpdate`), not when we last synced. */
+  carrierCheckedAtIso?: string | null;
 }
 
 export interface CarrierWebhookUpdate {
@@ -99,6 +101,8 @@ export interface CarrierWebhookUpdate {
   eventsJson?: string;
   estimatedDeliveryIso?: string;
   updatedAtIso?: string;
+  /** 17TRACK's own "Tracked" time: when it last finished asking the carrier. */
+  carrierCheckedAtIso?: string;
 }
 
 export interface ExtractedShipment {

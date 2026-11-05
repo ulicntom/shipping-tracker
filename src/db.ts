@@ -35,6 +35,7 @@ const PACKAGE_COLUMN_MIGRATIONS: Array<[name: string, definition: string]> = [
   ['last_event_text', 'TEXT'],
   ['last_event_time_iso', 'TEXT'],
   ['events_json', 'TEXT'],
+  ['carrier_checked_at_iso', 'TEXT'],
 ];
 
 export function initDb(dbPath: string = process.env.TRACKER_DB_PATH || 'tracker.sqlite'): DatabaseSync {
@@ -93,7 +94,8 @@ export function initDb(dbPath: string = process.env.TRACKER_DB_PATH || 'tracker.
       is_misc INTEGER NOT NULL DEFAULT 0,
       last_event_text TEXT,
       last_event_time_iso TEXT,
-      events_json TEXT
+      events_json TEXT,
+      carrier_checked_at_iso TEXT
     );
   `);
 
@@ -216,6 +218,7 @@ interface PackageRow {
   last_event_text: string | null;
   last_event_time_iso: string | null;
   events_json: string | null;
+  carrier_checked_at_iso: string | null;
 }
 
 type PackageFields = Partial<Omit<PackageRow, 'id'>>;
@@ -259,6 +262,7 @@ function toRecord(row: PackageRow): PackageRecord {
     lastEventText: row.last_event_text,
     lastEventTimeIso: row.last_event_time_iso,
     eventsJson: row.events_json,
+    carrierCheckedAtIso: row.carrier_checked_at_iso,
   };
 }
 
@@ -773,8 +777,10 @@ export function markPackageRegistered(trackingNumber: string): void {
 // Carrier (17TRACK) updates
 // ---------------------------------------------------------------------------
 
-/** Row fields a carrier update may change. `updated_at_iso` is excluded: it advances on every
- *  sync for a package without a carrier event time, which would make each one look like a change. */
+/** Row fields a carrier update may change. Two columns are deliberately excluded:
+ *  `updated_at_iso`, which advances on every sync for a package without a carrier event time, and
+ *  `carrier_checked_at_iso`, which advances whenever 17TRACK re-queries the carrier. Neither means
+ *  the shipment moved, and counting them would report a change on every quiet sync. */
 const CARRIER_FIELDS = [
   'carrier',
   'status',
@@ -806,6 +812,7 @@ export function applyCarrierUpdate(update: CarrierWebhookUpdate): 'unmatched' | 
       last_event_time_iso = COALESCE(NULLIF(?, ''), last_event_time_iso),
       events_json = COALESCE(NULLIF(?, ''), events_json),
       estimated_delivery_iso = COALESCE(NULLIF(?, ''), estimated_delivery_iso),
+      carrier_checked_at_iso = COALESCE(NULLIF(?, ''), carrier_checked_at_iso),
       updated_at_iso = MAX(updated_at_iso, ?)
     WHERE id = ?
   `).run(
@@ -816,6 +823,7 @@ export function applyCarrierUpdate(update: CarrierWebhookUpdate): 'unmatched' | 
     update.lastEventTimeIso ?? '',
     update.eventsJson ?? '',
     update.estimatedDeliveryIso ?? '',
+    update.carrierCheckedAtIso ?? '',
     update.updatedAtIso ?? new Date().toISOString(),
     existing.id
   );
@@ -845,6 +853,7 @@ export function insertFromCarrier(
     last_event_text: update.lastEventText ?? null,
     last_event_time_iso: update.lastEventTimeIso ?? null,
     events_json: update.eventsJson ?? null,
+    carrier_checked_at_iso: update.carrierCheckedAtIso ?? null,
     tracker_registered: 1,
     is_misc: 0,
     updated_at_iso: update.updatedAtIso ?? new Date().toISOString(),

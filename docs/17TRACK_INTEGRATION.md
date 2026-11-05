@@ -24,14 +24,16 @@ Fields read from list items:
 | Field | Meaning |
 |---|---|
 | `FTrackInfoId`, `FTrackNo`, `FRemark` | account item ID, tracking number, our `[Merchant] Item {order}` label |
+| `FCompleteUpdate` | **UTC.** When 17TRACK last finished querying the carrier ("Tracked" in their web app). Stored as `carrier_checked_at_iso` and shown in the dashboard's **Last checked** column: it is the real freshness of everything else in the item |
+| `FCreateTime` | **UTC.** When the code was added to the account (the 3-day invalid grace period counts from here) |
 | `FPackageState` | status code (table below); absent while 17TRACK is still searching |
 | `FTrackStateType` | `0` invalid (17TRACK can't track it; carrier not detected, candidates in `FFirstCarrierOptions`), `2` tracked, `3` timed out |
 | `FFirstCarrier`, `FSecondCarrier` | numeric carrier codes (origin and last-mile, `0` = none), named via `CARRIER_NAMES` in `carrier.ts` |
-| `FLastEvent` | JSON string `{ z: text, a: local time without zone, c/d: location, dd: { d, t, tz } }`, or `""` when there is no event. The time is taken from `dd` (it has the zone offset), falling back to `a` |
+| `FLastEvent` | JSON string `{ z: text, a: local time without zone, c/d: location, dd: { d, t, tz } }`, or `""` when there is no event. The time comes from `dd` when it has an offset. **`dd.tz` is sometimes `null`** (seen on PostNL) and `a` never has a zone, so for those events 17TRACK gives us no offset at all and the wall clock is read as `DISPLAY_TZ` — a guess, but one that does not depend on which machine ran the sync |
 
 The list gives only the latest event; the full checkpoint history isn't available through this API (the 17TRACK web app links to t.17track.net for it). `FCheckpoints` is still parsed in case it appears, but it has not been seen in real responses. Carrier names are not in the response: the full code list is at `res.17track.net/asset/carrier/info/carrier.en.js`, and `CARRIER_NAMES` holds the codes we see. Unknown codes leave the package's carrier unchanged.
 
-Other read-only methods the web app uses: `GetIndexData { IsArchived }` (slot quota `utn: { cnum: limit, unum: used, inum: invalid, anum: archived }`, plus counts per state), `GetTrackInfoById { isa, tids: [...] }` (refresh specific items). `GetTrackInfoList` returns `pageInfo.TotalCount` and also accepts `Item` (search), `ct`/`ut` (date ranges) and `ob` (sort).
+Other read-only methods the web app uses: `GetIndexData { IsArchived }` (slot quota `utn: { cnum: limit, unum: used, inum: invalid, anum: archived }`, plus counts per state), `GetTrackInfoById { isa, tids: [...] }` (**a read, not a refresh** — it returns the stored snapshot for specific items; the web app's Refresh button just polls it every 5 s, it does not make 17TRACK re-query the carrier). `GetTrackInfoList` returns `pageInfo.TotalCount` and also accepts `Item` (search), `ct`/`ut` (date ranges) and `ob` (sort).
 
 ## Status mapping (`map17TrackStatus`)
 
@@ -80,3 +82,23 @@ The remark ("memo" in the 17TRACK app) is the only per-code storage outside the 
 - **Older remarks** without an order ID (`[Merchant] Item`) and old `[Merchant] Order #123` labels still parse.
 - **Restored codes with no order ID** (e.g. ones archived before this format) can be linked by hand with the dashboard's **Set order #** button, which merges them into the order's package.
 
+
+## Freshness: when 17TRACK's data actually changes
+
+There is **no way to make 17TRACK re-query a carrier** through this API. The buyer OrderApi has no
+re-track method; the web app's Refresh button is a read (`GetTrackInfoById`). `SetTrackActivate`
+exists but only applies to `FTrackStateType` 3 ("not updated for a long time") rows and spends the
+account's daily quota (free tier: 40/day, consumed by `AddTrackNo` and `SetTrackActivate`).
+
+17TRACK re-queries carriers on **its own schedule**, which a 16-hour read-only poll measured at
+roughly **every 4 hours** per code, staggered between codes. Our own API reads do **not** trigger a
+re-query: `FCompleteUpdate` moved between polls, never at the moment of one.
+
+Two consequences:
+
+- The dashboard can never be fresher than `FCompleteUpdate`. A sync that writes nothing is the
+  normal case, not a failure, and pressing "Sync Now" cannot pull in an event the carrier has not
+  yet given 17TRACK.
+- A re-query is **not** an update. `FCompleteUpdate` advancing while `FLastEvent` stays put means
+  17TRACK asked and the carrier had nothing new. This is why `carrier_checked_at_iso` is excluded
+  from the change detection in `applyCarrierUpdate`.

@@ -1,4 +1,5 @@
 import type { PackageRecord, TrackingCheckpoint } from './types.ts';
+import { displayTz, formatAge, formatShortTime } from './time.ts';
 
 /** Server-rendered dashboard: three package tables plus a small inline client script. */
 
@@ -76,22 +77,9 @@ function renderTrackingCell(pkg: PackageRecord): string {
   `;
 }
 
-function formatShortTime(iso?: string | null): string {
-  if (!iso) return '';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return '';
-  return d.toLocaleString('en-GB', {
-    day: '2-digit',
-    month: 'short',
-    hour: '2-digit',
-    minute: '2-digit',
-  });
-}
-
 export function renderEventCell(pkg: PackageRecord): string {
   const eventText = (pkg.lastEventText ?? '').trim();
   const location = (pkg.latestLocation ?? '').trim();
-  const timeLabel = formatShortTime(pkg.lastEventTimeIso ?? pkg.updatedAtIso);
 
   let checkpoints: TrackingCheckpoint[] = [];
   const eventsRaw = pkg.eventsJson;
@@ -112,9 +100,6 @@ export function renderEventCell(pkg: PackageRecord): string {
   const metaParts: string[] = [];
   if (eventText && location && location.toLowerCase() !== eventText.toLowerCase()) {
     metaParts.push(escapeHtml(location));
-  }
-  if (timeLabel) {
-    metaParts.push(escapeHtml(timeLabel));
   }
   const metaHtml =
     metaParts.length > 0 ? `<div class="event-meta">${metaParts.join(' &middot; ')}</div>` : '';
@@ -167,8 +152,50 @@ export function renderDashboardHtml(packages: PackageRecord[], isGmailConnected:
     }
   };
 
+  // For Misc orders there is no carrier data at all: updated_at_iso is the email (or a manual edit)
   const updatedCell = (pkg: PackageRecord) =>
     `<span class="meta-text">${pkg.updatedAtIso ? escapeHtml(formatShortTime(pkg.updatedAtIso)) : '—'}</span>`;
+
+  /**
+   * Every timestamp on its own labelled line. The old single "Updated" column held
+   * MAX(carrier event time, email received time), so a new email made a parcel look freshly
+   * tracked and a quiet sync looked like no sync at all, with no way to tell them apart.
+   */
+  const timeLine = (label: string, value: string, title: string, muted = false) =>
+    `<div class="time-line" title="${escapeHtml(title)}"><span class="time-label">${label}</span>` +
+    `<span${muted ? ' class="muted"' : ''}>${escapeHtml(value)}</span></div>`;
+
+  /** updated_at_iso above the carrier event time means something other than the carrier moved it. */
+  const emailTouch = (pkg: PackageRecord) =>
+    pkg.updatedAtIso && pkg.updatedAtIso > (pkg.lastEventTimeIso ?? '') ? pkg.updatedAtIso : null;
+
+  const timesCell = (pkg: PackageRecord) => {
+    const lines: string[] = [];
+    const event = formatShortTime(pkg.lastEventTimeIso);
+    if (event) lines.push(timeLine('event', event, "When the carrier's latest event happened"));
+    const checked = pkg.carrierCheckedAtIso;
+    lines.push(
+      checked
+        ? timeLine('checked', formatAge(checked), `17TRACK last queried the carrier at ${formatShortTime(checked)}`)
+        : timeLine('checked', 'not yet', 'Filled in on the next 17TRACK sync', true)
+    );
+    const touched = emailTouch(pkg);
+    if (touched) {
+      lines.push(timeLine('email', formatShortTime(touched), 'Last email or manual edit that touched this row'));
+    }
+    return `<div class="times-cell">${lines.join('')}</div>`;
+  };
+
+  /** Delivered codes are archived at 17TRACK and never queried again, so "checked" is meaningless. */
+  const deliveredTimesCell = (pkg: PackageRecord) => {
+    const lines: string[] = [];
+    const event = formatShortTime(pkg.lastEventTimeIso);
+    if (event) lines.push(timeLine('event', event, "When the carrier's latest event happened"));
+    if (pkg.updatedAtIso) {
+      lines.push(timeLine('updated', formatShortTime(pkg.updatedAtIso), 'When this row last changed'));
+    }
+    return `<div class="times-cell">${lines.join('')}</div>`;
+  };
   const button = (pkg: PackageRecord, label: string, handler: string, cls = '', title = '') =>
     `<button class="action-btn ${cls}" data-id="${pkg.id}" data-name="${escapeHtml(pkg.merchant || 'Package')}" onclick="${handler}(this)"${title ? ` title="${title}"` : ''}>${label}</button>`;
 
@@ -179,7 +206,7 @@ export function renderDashboardHtml(packages: PackageRecord[], isGmailConnected:
     { header: 'Carrier', cell: (p) => (p.carrier ? escapeHtml(p.carrier) : '<span class="meta-text">—</span>') },
     { header: 'Tracking / Reference', cell: renderTrackingCell },
     { header: 'Location / Event', cell: renderEventCell },
-    { header: 'Updated', width: '130px', cell: updatedCell },
+    { header: 'Times', width: '165px', cell: timesCell },
     {
       header: 'Actions',
       width: '100px',
@@ -190,6 +217,12 @@ export function renderDashboardHtml(packages: PackageRecord[], isGmailConnected:
         </div>`,
     },
   ];
+
+  // A delivered package is archived at 17TRACK and never queried again, so "Last checked" would
+  // read "not yet known" forever. Show when the row last changed instead.
+  const deliveredColumns: Column[] = trackedColumns.map((col) =>
+    col.header === 'Times' ? { ...col, cell: deliveredTimesCell } : col
+  );
 
   const miscColumns: Column[] = [
     { header: 'Status', width: '120px', cell: (p) => formatStatus(p.status) },
@@ -203,7 +236,7 @@ export function renderDashboardHtml(packages: PackageRecord[], isGmailConnected:
       header: 'Reference / Order ID',
       cell: (p) => `<code class="ref-only">#${escapeHtml(p.orderId || p.trackingNumber || 'Manual')}</code>`,
     },
-    { header: 'Updated', width: '130px', cell: updatedCell },
+    { header: 'Email update', width: '130px', cell: updatedCell },
     {
       header: 'Actions',
       width: '140px',
@@ -246,6 +279,8 @@ export function renderDashboardHtml(packages: PackageRecord[], isGmailConnected:
             .muted { color: #777 !important; }
             .ref-only { color: #66b2ff !important; }
             .event-meta { color: #aaa !important; }
+            .times-cell { color: #aaa !important; }
+            .time-label { color: #777 !important; }
             .event-timeline { color: #bbb !important; }
             .cp-time { color: #777 !important; }
           }
@@ -264,6 +299,8 @@ export function renderDashboardHtml(packages: PackageRecord[], isGmailConnected:
           .event-cell { line-height: 1.35; }
           .event-headline { font-weight: 500; font-size: 0.85rem; }
           .event-meta { font-size: 0.78rem; color: #555; margin-top: 2px; }
+          .times-cell { font-size: 0.78rem; color: #555; line-height: 1.5; white-space: nowrap; }
+          .time-label { display: inline-block; min-width: 54px; color: #999; }
           .event-details { cursor: pointer; }
           .event-details summary { list-style: none; outline: none; }
           .event-details summary::-webkit-details-marker { display: none; }
@@ -412,7 +449,9 @@ export function renderDashboardHtml(packages: PackageRecord[], isGmailConnected:
 
         <div class="summary-box">
           Tracking <strong>${packages.length}</strong> packages (${active.length} active, ${misc.length} misc, ${delivered.length} delivered).
-          Auto-sync runs every 30 minutes.
+          Auto-sync runs every 30 minutes; it can only show what 17TRACK already has, and 17TRACK
+          re-queries carriers on its own schedule (the <strong>checked</strong> time).
+          Times in ${escapeHtml(displayTz())}.
         </div>
 
         <hr>
@@ -430,7 +469,7 @@ export function renderDashboardHtml(packages: PackageRecord[], isGmailConnected:
 
         <section>
           <h2>Delivered (${delivered.length})</h2>
-          ${renderTable(delivered, trackedColumns, 'No delivered shipments recorded yet.')}
+          ${renderTable(delivered, deliveredColumns, 'No delivered shipments recorded yet.')}
         </section>
 
         <script>

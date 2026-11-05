@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { utcStampToIso, wallClockToIso } from './time.ts';
 import type { CarrierWebhookUpdate, PackageRecord, PackageStatus, TrackingCheckpoint } from './types.ts';
 import {
   applyCarrierUpdate,
@@ -292,8 +293,14 @@ interface TrackEvent {
 /** One entry of the GetTrackInfoList response (only the fields we use). */
 interface TrackItem {
   FTrackInfoId?: string | number;
-  /** When the code was added to the account, e.g. "2026-11-03 17:43:06" (timezone unspecified). */
+  /** When the code was added to the account, e.g. "2026-11-03 17:43:06". UTC. */
   FCreateTime?: string;
+  /**
+   * When 17TRACK last finished querying the carrier ("Tracked" in their web app), UTC. This is the
+   * real freshness of everything else in the item: 17TRACK re-queries on its own schedule (observed
+   * roughly every 4 hours), and our reads do not trigger it, so our data can never be fresher.
+   */
+  FCompleteUpdate?: string;
   FTrackNo?: string;
   FRemark?: string;
   FPackageState?: number;
@@ -325,7 +332,8 @@ const INVALID_GRACE_MS = 3 * 24 * 60 * 60 * 1000;
 /** Invalid, and has been for longer than the grace period (an unparseable add time counts as old). */
 function isConfirmedInvalid(item: TrackItem, now = Date.now()): boolean {
   if (trackState(item) !== 'invalid') return false;
-  const added = Date.parse(String(item.FCreateTime ?? '').trim().replace(' ', 'T') + 'Z');
+  const addedIso = utcStampToIso(item.FCreateTime);
+  const added = addedIso ? Date.parse(addedIso) : NaN;
   return Number.isNaN(added) || now - added >= INVALID_GRACE_MS;
 }
 
@@ -378,14 +386,21 @@ function toIso(value: unknown): string | undefined {
   return Number.isNaN(d.getTime()) ? undefined : d.toISOString();
 }
 
-/** Event time, using the zone offset in `dd` when present (`a` has no zone and would be read as server time). */
+/**
+ * Event time. `dd` carries the event location's offset and is used whenever it has one.
+ *
+ * `dd.tz` is genuinely sometimes `null` (seen on PostNL), and `a` never has a zone, so for those
+ * events 17TRACK simply does not tell us the offset. We read the wall clock as DISPLAY_TZ: a guess,
+ * but a deterministic one. Parsing it with `new Date()` instead would read it in the *process* zone,
+ * which stored the same event an hour apart on Render (UTC) and on a CET machine.
+ */
 function eventTimeIso(ev: TrackEvent): string | undefined {
   const dd = ev.dd;
   if (dd?.d && dd.t && dd.tz && /^[+-]\d{2}:\d{2}$/.test(dd.tz)) {
     const zoned = toIso(`${dd.d}T${dd.t}${dd.tz}`);
     if (zoned) return zoned;
   }
-  return toIso(ev.a);
+  return wallClockToIso(ev.a ?? (dd?.d && dd.t ? `${dd.d}T${dd.t}` : undefined));
 }
 
 /**
@@ -439,6 +454,7 @@ export function parseTrackItem(item: TrackItem, options: { archived?: boolean } 
     lastEventTimeIso,
     eventsJson: checkpoints.length > 0 ? JSON.stringify(checkpoints) : undefined,
     updatedAtIso: lastEventTimeIso || new Date().toISOString(),
+    carrierCheckedAtIso: utcStampToIso(item.FCompleteUpdate),
   };
 }
 

@@ -276,9 +276,11 @@ test('a package moved to Manual keeps its tracking number, visibly, and can go b
   assert.ok(manual.includes('t.17track.net'), 'with its 17TRACK link');
   assert.ok(manual.includes('AP00100104770983'), 'and its alternate code');
   assert.ok(manual.includes('3077428918307671'), 'and its order ID');
-  // It already has a code, so offer the way back instead of "+ Track"
+  // A coded Manual order gets both: replace the code, or go back to Active keeping it
   assert.ok(manual.includes('moveToActive'), manual);
-  assert.ok(!manual.includes('promptAddTracking'), 'no "+ Track" on a row that already has a code');
+  assert.ok(manual.includes('promptAddTracking'), 'replacing the code stays available');
+  assert.ok(manual.includes('↻ Code'), 'labelled as a replacement, not as adding a first code');
+  assert.ok(manual.includes('data-tracking="DR4631417236E"'), 'the prompt is seeded with the current code');
 
   // A Manual order with no code keeps "+ Track"
   const bare = reconcilePackage({
@@ -287,5 +289,9 @@ test('a package moved to Manual keeps its tracking number, visibly, and can go b
   });
   assert.strictEqual(bare.isMisc, true);
   const html2 = await (await fetch(baseUrl + '/')).text();
-  assert.ok(html2.slice(html2.indexOf('Misc / Manual Orders'), html2.indexOf('Delivered (')).includes('promptAddTracking'));
+  // Isolate that row: the Manual table also holds the coded one from above
+  const bareRow = html2.split('<tr>').find((r) => r.includes('Keyboard'))!;
+  assert.ok(bareRow.includes('+ Track'), 'a codeless Manual order still offers a first code');
+  assert.ok(!bareRow.includes('↻ Code'), 'it has no code to replace');
+  assert.ok(!bareRow.includes('→ Active'), 'and none to carry back to Active');
 });

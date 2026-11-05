@@ -200,7 +200,8 @@ export function renderDashboardHtml(packages: PackageRecord[], isGmailConnected:
     return `<div class="times-cell">${lines.join('')}</div>`;
   };
   const button = (pkg: PackageRecord, label: string, handler: string, cls = '', title = '') =>
-    `<button class="action-btn ${cls}" data-id="${pkg.id}" data-name="${escapeHtml(pkg.merchant || 'Package')}" onclick="${handler}(this)"${title ? ` title="${title}"` : ''}>${label}</button>`;
+    `<button class="action-btn ${cls}" data-id="${pkg.id}" data-name="${escapeHtml(pkg.merchant || 'Package')}" ` +
+    `data-tracking="${escapeHtml(pkg.trackingNumber || '')}" onclick="${handler}(this)"${title ? ` title="${title}"` : ''}>${label}</button>`;
 
   const trackedColumns: Column[] = [
     { header: 'Status', width: '130px', cell: (p) => formatStatus(p.status) },
@@ -248,9 +249,16 @@ export function renderDashboardHtml(packages: PackageRecord[], isGmailConnected:
         <div class="actions">
           ${button(p, 'Delivered', 'markDelivered')}
           ${
+            // Setting a code is always available: on a codeless order it starts tracking, on one
+            // that already has a code it replaces it (the old code is kept as an alternate).
             p.trackingNumber
-              ? button(p, '→ Active', 'moveToActive', 'btn-sec', 'Move back to Active shipments and let carrier sync drive it again')
-              : button(p, '+ Track', 'promptAddTracking', 'btn-sec', 'Assign carrier tracking code')
+              ? button(p, '↻ Code', 'promptAddTracking', 'btn-sec', 'Replace the tracking code. The current one is kept as an alternate, and the order moves back to Active')
+              : button(p, '+ Track', 'promptAddTracking', 'btn-sec', 'Assign a carrier tracking code; this moves the order to Active')
+          }
+          ${
+            p.trackingNumber
+              ? button(p, '→ Active', 'moveToActive', 'btn-sec', 'Move back to Active shipments, keeping this code')
+              : ''
           }
           ${p.orderId ? '' : button(p, 'Set order #', 'promptSetOrder', 'btn-sec', 'Link to an order; merges rows of the same order')}
           ${button(p, '⊘ Hide', 'hideRow', 'btn-sec', 'Hide from the dashboard; it keeps syncing and can be unhidden')}
@@ -597,7 +605,13 @@ export function renderDashboardHtml(packages: PackageRecord[], isGmailConnected:
 
           async function promptAddTracking(btn) {
             const id = btn.getAttribute('data-id');
-            const code = prompt('Enter carrier tracking number for this order:');
+            const current = btn.getAttribute('data-tracking') || '';
+            const code = prompt(
+              current
+                ? 'Replace tracking number for this order.\\n\\nCurrent: ' + current + '\\nIt is kept as an alternate, and the order moves back to Active.'
+                : 'Enter carrier tracking number for this order.\\n\\nThis moves the order to Active.',
+              current
+            );
             if (!code || !code.trim()) return;
             try {
               const res = await fetch('/api/packages/' + id + '/tracking', {

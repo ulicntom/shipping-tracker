@@ -85,19 +85,26 @@ test('GET / renders dashboard with packages', async () => {
   assert.ok(!html.includes('<td>'));
 });
 
-test('GET / renders syntactically valid client-side scripts', async () => {
-  const res = await fetch(`${baseUrl}/`);
+test('the dashboard loads its script from /app.js, which is valid JavaScript', async () => {
+  const html = await (await fetch(`${baseUrl}/`)).text();
+  assert.ok(html.includes('<script src="/app.js" defer></script>'));
+  // Inline scripts would need escaping inside the TS template string; keep them out of the page
+  assert.ok(!/<script>/.test(html));
+
+  const res = await fetch(`${baseUrl}/app.js`);
   assert.strictEqual(res.status, 200);
-  const html = await res.text();
-
-  const scriptMatches = [...html.matchAll(/<script[\s\S]*?>([\s\S]*?)<\/script>/gi)];
-  assert.ok(scriptMatches.length > 0, 'Expected at least one <script> tag in dashboard');
-
-  for (const [fullTag, scriptContent] of scriptMatches) {
-    assert.doesNotThrow(() => {
-      new vm.Script(scriptContent);
-    }, `Script syntax error in: ${fullTag.slice(0, 100)}...`);
+  assert.match(res.headers.get('content-type') ?? '', /^text\/javascript/);
+  const js = await res.text();
+  assert.doesNotThrow(() => new vm.Script(js));
+  const handlers = ['triggerSync', 'trigger17TrackSync', 'markDelivered', 'revertStatus', 'promptAddTracking', 'promptSetOrder'];
+  handlers.push('moveToManual', 'moveToActive', 'hideRow', 'unhideRow', 'deleteOrder');
+  for (const handler of handlers) {
+    assert.ok(js.includes(`function ${handler}(`), handler);
   }
+
+  const etag = res.headers.get('etag') ?? '';
+  assert.ok(etag);
+  assert.strictEqual((await fetch(`${baseUrl}/app.js`, { headers: { 'If-None-Match': etag } })).status, 304);
 });
 
 test('GET /api/packages returns JSON array', async () => {

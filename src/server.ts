@@ -1,5 +1,6 @@
 import http from 'node:http';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import {
   initDb,
@@ -135,6 +136,42 @@ function authErrorPage(title: string, detail = ''): string {
   return `<h1>${escapeHtml(title)}</h1>${detail ? `<p>${escapeHtml(detail)}</p>` : ''}<a href="/">Return to Dashboard</a>`;
 }
 
+// ---------------------------------------------------------------------------
+// Static files (public/): a fixed allowlist, so no request path ever reaches the filesystem
+// ---------------------------------------------------------------------------
+
+interface StaticFile {
+  file: string;
+  contentType: string;
+  cacheControl: string;
+  /** Served before the login gate. */
+  isPublic: boolean;
+}
+
+const STATIC_FILES: Record<string, StaticFile> = {
+  '/app.js': { file: 'app.js', contentType: 'text/javascript; charset=utf-8', cacheControl: 'no-cache', isPublic: false },
+};
+
+const PUBLIC_DIR = new URL('../public/', import.meta.url);
+const staticCache = new Map<string, { body: Buffer; etag: string }>();
+
+function sendStatic(req: http.IncomingMessage, res: http.ServerResponse, entry: StaticFile): void {
+  let cached = staticCache.get(entry.file);
+  if (!cached) {
+    const body = readFileSync(new URL(entry.file, PUBLIC_DIR));
+    cached = { body, etag: `"${createHash('sha1').update(body).digest('base64url')}"` };
+    staticCache.set(entry.file, cached);
+  }
+  const headers = { 'Content-Type': entry.contentType, 'Cache-Control': entry.cacheControl, ETag: cached.etag };
+  if (req.headers['if-none-match'] === cached.etag) {
+    res.writeHead(304, headers);
+    res.end();
+    return;
+  }
+  res.writeHead(200, headers);
+  res.end(req.method === 'HEAD' ? undefined : cached.body);
+}
+
 class BadRequest extends Error {}
 
 async function readBody(req: http.IncomingMessage): Promise<string> {
@@ -173,6 +210,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       timestamp: new Date().toISOString(),
     });
   }
+
+  const staticFile = req.method === 'GET' || req.method === 'HEAD' ? STATIC_FILES[url.pathname] : undefined;
+  if (staticFile?.isPublic) return sendStatic(req, res, staticFile);
 
   if (isCrossOriginWrite(req)) {
     return sendJson(res, 403, { error: 'Cross-origin request rejected' });
@@ -216,6 +256,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     return;
   }
   if (auth.renew) res.setHeader('Set-Cookie', auth.renew);
+
+  if (staticFile) return sendStatic(req, res, staticFile);
 
   if (route === 'GET /') {
     return sendHtml(res, 200, renderDashboardHtml(getAllPackages(), isGmailConnected(), { canSignOut: Boolean(password) }));

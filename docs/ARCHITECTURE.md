@@ -85,11 +85,12 @@ A single row (`id = 1`) with `encrypted_payload` (AES-256-GCM `iv:tag:ciphertext
 
 ## HTTP API
 
-Every route except `/api/health` requires Basic auth when `DASHBOARD_PASSWORD` is set.
+When `DASHBOARD_PASSWORD` is set, every route except `/api/health` and `/login` requires a session cookie from `/login` (or, for scripts, a Basic auth header with the same password). Without one, pages redirect to `/login` and `/api/*` answers `401` JSON. Writes from another origin get `403`.
 
 | Route | Purpose |
 |---|---|
 | `GET /` | dashboard |
+| `GET`/`POST /login`, `POST /logout` | sign in with `DASHBOARD_PASSWORD` / sign out |
 | `GET /api/health` | health check (use this for uptime pings) |
 | `GET /api/packages` | all packages as JSON |
 | `POST /api/packages/:id/status` | `{ status }`: Mark Delivered / Revert |

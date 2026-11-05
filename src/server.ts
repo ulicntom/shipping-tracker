@@ -1,5 +1,5 @@
 import http from 'node:http';
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import {
   initDb,
@@ -15,25 +15,71 @@ import {
 import { importDbPackagesTo17Track, rehydrateFrom17Track } from './carrier.ts';
 import { syncPipeline } from './pipeline.ts';
 import { buildAuthUrl, exchangeCodeForTokens, getOAuthClient } from './oauth.ts';
-import { escapeHtml, renderDashboardHtml } from './views.ts';
+import { escapeHtml, renderDashboardHtml, renderLoginHtml } from './views.ts';
 import { isPackageStatus } from './types.ts';
+import {
+  SESSION_COOKIE,
+  clearedSessionCookie,
+  issueSessionToken,
+  passwordMatches,
+  readCookie,
+  sessionCookie,
+  shouldRenewSession,
+  verifySessionToken,
+} from './session.ts';
 
 const SYNC_INTERVAL_MS = 30 * 60 * 1000;
+const LOGIN_FAILURE_DELAY_MS = 1000;
 
 // ---------------------------------------------------------------------------
 // Access control
 // ---------------------------------------------------------------------------
 
-/** HTTP Basic auth gate. Enabled only when DASHBOARD_PASSWORD is set (any username is accepted). */
-function isAuthorized(req: http.IncomingMessage): boolean {
+function requestProto(req: http.IncomingMessage): string {
+  const forwarded = req.headers['x-forwarded-proto'];
+  if (typeof forwarded === 'string' && forwarded) return forwarded.split(',')[0].trim();
+  return 'encrypted' in req.socket && (req.socket as { encrypted?: boolean }).encrypted ? 'https' : 'http';
+}
+
+function isSecureRequest(req: http.IncomingMessage): boolean {
+  return requestProto(req) === 'https';
+}
+
+/**
+ * Login gate, enabled only when DASHBOARD_PASSWORD is set. The browser (and the installed app)
+ * signs in once and keeps a signed session cookie; a Basic auth header is still accepted so
+ * scripts and curl keep working. `renew` is a fresh cookie to send when the session is ageing.
+ */
+function checkAuth(req: http.IncomingMessage): { ok: boolean; renew?: string } {
   const password = process.env.DASHBOARD_PASSWORD;
-  if (!password) return true;
+  if (!password) return { ok: true };
+
   const [scheme, encoded] = (req.headers.authorization ?? '').split(' ');
-  if (scheme !== 'Basic' || !encoded) return false;
-  const decoded = Buffer.from(encoded, 'base64').toString('utf-8');
-  const supplied = decoded.slice(decoded.indexOf(':') + 1);
-  const digest = (v: string) => createHash('sha256').update(v).digest();
-  return timingSafeEqual(digest(supplied), digest(password));
+  if (scheme === 'Basic' && encoded) {
+    const decoded = Buffer.from(encoded, 'base64').toString('utf-8');
+    if (passwordMatches(decoded.slice(decoded.indexOf(':') + 1), password)) return { ok: true };
+  }
+
+  const expiresAtMs = verifySessionToken(readCookie(req.headers.cookie, SESSION_COOKIE), password);
+  if (expiresAtMs === null) return { ok: false };
+  return shouldRenewSession(expiresAtMs)
+    ? { ok: true, renew: sessionCookie(issueSessionToken(password), isSecureRequest(req)) }
+    : { ok: true };
+}
+
+/**
+ * Cookie auth lets any site make the browser send our cookie. SameSite=Lax already keeps it off
+ * cross-site POSTs; this rejects a state-changing request whose Origin is another site outright.
+ */
+function isCrossOriginWrite(req: http.IncomingMessage): boolean {
+  if (req.method === 'GET' || req.method === 'HEAD') return false;
+  const origin = req.headers.origin;
+  if (!origin) return false;
+  try {
+    return new URL(origin).host !== req.headers.host;
+  } catch {
+    return true;
+  }
 }
 
 // One-time OAuth `state` values issued by /auth/google, mapped to their expiry time.
@@ -58,11 +104,8 @@ function consumeOAuthState(state: string | null): boolean {
 }
 
 function getOAuthRedirectUri(req: http.IncomingMessage): string {
-  const proto =
-    req.headers['x-forwarded-proto'] ||
-    ('encrypted' in req.socket && (req.socket as { encrypted?: boolean }).encrypted ? 'https' : 'http');
   const host = req.headers.host || 'localhost:3000';
-  return `${proto}://${host}/oauth2callback`;
+  return `${requestProto(req)}://${host}/oauth2callback`;
 }
 
 // ---------------------------------------------------------------------------
@@ -78,6 +121,11 @@ function sendJson(res: http.ServerResponse, status: number, body: unknown): void
   res.end(JSON.stringify(body));
 }
 
+function redirect(res: http.ServerResponse, location: string): void {
+  res.writeHead(302, { Location: location });
+  res.end();
+}
+
 function sendHtml(res: http.ServerResponse, status: number, html: string): void {
   res.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8' });
   res.end(html);
@@ -89,9 +137,14 @@ function authErrorPage(title: string, detail = ''): string {
 
 class BadRequest extends Error {}
 
-async function readJson<T>(req: http.IncomingMessage): Promise<Partial<T>> {
+async function readBody(req: http.IncomingMessage): Promise<string> {
   let body = '';
   for await (const chunk of req) body += chunk;
+  return body;
+}
+
+async function readJson<T>(req: http.IncomingMessage): Promise<Partial<T>> {
+  const body = await readBody(req);
   try {
     return JSON.parse(body || '{}') as Partial<T>;
   } catch {
@@ -121,14 +174,51 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     });
   }
 
-  if (!isAuthorized(req)) {
-    res.writeHead(401, { 'WWW-Authenticate': 'Basic realm="Package Tracker"', 'Content-Type': 'text/plain' });
-    res.end('Authentication required');
+  if (isCrossOriginWrite(req)) {
+    return sendJson(res, 403, { error: 'Cross-origin request rejected' });
+  }
+
+  const password = process.env.DASHBOARD_PASSWORD;
+
+  if (route === 'GET /login') {
+    if (!password || checkAuth(req).ok) return redirect(res, '/');
+    return sendHtml(res, 200, renderLoginHtml());
+  }
+
+  if (route === 'POST /login') {
+    if (!password) return redirect(res, '/');
+    const supplied = new URLSearchParams(await readBody(req)).get('password') ?? '';
+    if (!passwordMatches(supplied, password)) {
+      // Slows down guessing; the dashboard has a single shared password
+      await new Promise((resolve) => setTimeout(resolve, LOGIN_FAILURE_DELAY_MS));
+      return sendHtml(res, 401, renderLoginHtml('Wrong password.'));
+    }
+    res.writeHead(303, {
+      Location: '/',
+      'Set-Cookie': sessionCookie(issueSessionToken(password), isSecureRequest(req)),
+    });
+    res.end();
     return;
   }
 
+  if (route === 'POST /logout') {
+    res.writeHead(303, { Location: password ? '/login' : '/', 'Set-Cookie': clearedSessionCookie(isSecureRequest(req)) });
+    res.end();
+    return;
+  }
+
+  const auth = checkAuth(req);
+  if (!auth.ok) {
+    if (url.pathname.startsWith('/api/')) return sendJson(res, 401, { error: 'Authentication required' });
+    if (req.method === 'GET') return redirect(res, '/login');
+    res.writeHead(401, { 'Content-Type': 'text/plain' });
+    res.end('Authentication required');
+    return;
+  }
+  if (auth.renew) res.setHeader('Set-Cookie', auth.renew);
+
   if (route === 'GET /') {
-    return sendHtml(res, 200, renderDashboardHtml(getAllPackages(), isGmailConnected()));
+    return sendHtml(res, 200, renderDashboardHtml(getAllPackages(), isGmailConnected(), { canSignOut: Boolean(password) }));
   }
 
   if (route === 'GET /api/packages') {

@@ -250,23 +250,118 @@ test('GET /oauth2callback exchanges authorization code for tokens and redirects'
   }
 });
 
-test('DASHBOARD_PASSWORD enables Basic auth on every route except /api/health', async () => {
+async function signIn(password: string): Promise<Response> {
+  return fetch(`${baseUrl}/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ password }).toString(),
+    redirect: 'manual',
+  });
+}
+
+test('DASHBOARD_PASSWORD gates every route except /api/health and /login', async () => {
   process.env.DASHBOARD_PASSWORD = 'hunter2';
   try {
-    assert.strictEqual((await fetch(`${baseUrl}/`)).status, 401);
-    assert.strictEqual((await fetch(`${baseUrl}/api/packages`)).status, 401);
-    assert.strictEqual((await fetch(`${baseUrl}/auth/google`, { redirect: 'manual' })).status, 401);
+    const page = await fetch(`${baseUrl}/`, { redirect: 'manual' });
+    assert.strictEqual(page.status, 302);
+    assert.strictEqual(page.headers.get('location'), '/login');
 
-    const wrong = 'Basic ' + Buffer.from('me:nope').toString('base64');
-    assert.strictEqual((await fetch(`${baseUrl}/`, { headers: { Authorization: wrong } })).status, 401);
+    const api = await fetch(`${baseUrl}/api/packages`);
+    assert.strictEqual(api.status, 401);
+    assert.deepStrictEqual(await api.json(), { error: 'Authentication required' });
 
-    const right = 'Basic ' + Buffer.from('me:hunter2').toString('base64');
-    assert.strictEqual((await fetch(`${baseUrl}/`, { headers: { Authorization: right } })).status, 200);
-
+    assert.strictEqual((await fetch(`${baseUrl}/auth/google`, { redirect: 'manual' })).headers.get('location'), '/login');
+    assert.strictEqual((await fetch(`${baseUrl}/api/sync`, { method: 'POST' })).status, 401);
     assert.strictEqual((await fetch(`${baseUrl}/api/health`)).status, 200);
+
+    const login = await fetch(`${baseUrl}/login`);
+    assert.strictEqual(login.status, 200);
+    assert.ok((await login.text()).includes('name="password"'));
   } finally {
     delete process.env.DASHBOARD_PASSWORD;
   }
+});
+
+test('signing in sets a session cookie that opens the dashboard', async () => {
+  process.env.DASHBOARD_PASSWORD = 'hunter2';
+  try {
+    const wrong = await signIn('nope');
+    assert.strictEqual(wrong.status, 401);
+    assert.strictEqual(wrong.headers.get('set-cookie'), null);
+    assert.ok((await wrong.text()).includes('Wrong password'));
+
+    const right = await signIn('hunter2');
+    assert.strictEqual(right.status, 303);
+    assert.strictEqual(right.headers.get('location'), '/');
+    const setCookie = right.headers.get('set-cookie') ?? '';
+    assert.match(setCookie, /^st_session=\d+\.[\w-]+; Path=\/; Max-Age=\d+; HttpOnly; SameSite=Lax$/);
+    const cookie = setCookie.split(';')[0];
+
+    const page = await fetch(`${baseUrl}/`, { headers: { Cookie: cookie } });
+    assert.strictEqual(page.status, 200);
+    assert.ok((await page.text()).includes('action="/logout"'));
+    assert.strictEqual((await fetch(`${baseUrl}/api/packages`, { headers: { Cookie: cookie } })).status, 200);
+
+    // A fresh session is not re-issued on every request
+    assert.strictEqual(page.headers.get('set-cookie'), null);
+
+    const tampered = cookie.replace(/\.(.)/, (_, c) => '.' + (c === 'A' ? 'B' : 'A'));
+    assert.strictEqual((await fetch(`${baseUrl}/api/packages`, { headers: { Cookie: tampered } })).status, 401);
+
+    const logout = await fetch(`${baseUrl}/logout`, { method: 'POST', headers: { Cookie: cookie }, redirect: 'manual' });
+    assert.strictEqual(logout.status, 303);
+    assert.match(logout.headers.get('set-cookie') ?? '', /^st_session=; Path=\/; Max-Age=0/);
+  } finally {
+    delete process.env.DASHBOARD_PASSWORD;
+  }
+});
+
+test('a session cookie is marked Secure behind an HTTPS proxy', async () => {
+  process.env.DASHBOARD_PASSWORD = 'hunter2';
+  try {
+    const res = await fetch(`${baseUrl}/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'X-Forwarded-Proto': 'https' },
+      body: 'password=hunter2',
+      redirect: 'manual',
+    });
+    assert.match(res.headers.get('set-cookie') ?? '', /; Secure$/);
+  } finally {
+    delete process.env.DASHBOARD_PASSWORD;
+  }
+});
+
+test('a Basic auth header is still accepted for scripts', async () => {
+  process.env.DASHBOARD_PASSWORD = 'hunter2';
+  try {
+    const wrong = 'Basic ' + Buffer.from('me:nope').toString('base64');
+    assert.strictEqual((await fetch(`${baseUrl}/api/packages`, { headers: { Authorization: wrong } })).status, 401);
+    const right = 'Basic ' + Buffer.from('me:hunter2').toString('base64');
+    assert.strictEqual((await fetch(`${baseUrl}/api/packages`, { headers: { Authorization: right } })).status, 200);
+  } finally {
+    delete process.env.DASHBOARD_PASSWORD;
+  }
+});
+
+test('state-changing requests from another origin are rejected', async () => {
+  const pkg = reconcilePackage({
+    threadId: 'th-csrf',
+    messageId: 'msg-csrf',
+    receivedAtIso: '2026-11-02T10:00:00.000Z',
+    shipment: { isShipping: true, trackingNumber: 'TEST777777', carrier: 'Carrier', status: 'shipped' },
+  });
+  const res = await fetch(`${baseUrl}/api/packages/${pkg.id}`, {
+    method: 'DELETE',
+    headers: { Origin: 'https://evil.example' },
+  });
+  assert.strictEqual(res.status, 403);
+
+  const sameOrigin = await fetch(`${baseUrl}/api/packages/${pkg.id}/hidden`, {
+    method: 'POST',
+    headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ hidden: true }),
+  });
+  assert.strictEqual(sameOrigin.status, 200);
 });
 
 test('POST /api/packages/:id/status rejects unknown statuses', async () => {

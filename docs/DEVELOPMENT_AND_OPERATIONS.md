@@ -12,7 +12,7 @@ Copy `.env.example` to `.env`.
 |---|:---:|---|
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | yes | Google OAuth client (Gmail read-only) |
 | `TOKEN_ENCRYPTION_KEY` | yes | 64 hex chars (`npm run gen-key`); encrypts OAuth tokens at rest |
-| `DASHBOARD_PASSWORD` | on any public host | enables HTTP Basic auth (any username) on everything except `/api/health` |
+| `DASHBOARD_PASSWORD` | on any public host | enables a login page (90-day signed session cookie) on everything except `/api/health`; changing it signs every device out. A Basic auth header with the same password (any username) also works, for scripts |
 | `GMAIL_REFRESH_TOKEN` | headless hosts | bootstraps Gmail access when the DB has no tokens (`npm run print-token`) |
 | `SEVENTEENTRACK_EMAIL`, `SEVENTEENTRACK_PASSWORD` | for live status | 17TRACK consumer account |
 | `GEMINI_API_KEY` | yes | Gemini extraction (the only extractor); without it, emails wait unprocessed |

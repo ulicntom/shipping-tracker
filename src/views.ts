@@ -132,7 +132,49 @@ export function renderEventCell(pkg: PackageRecord): string {
   `;
 }
 
-export function renderDashboardHtml(packages: PackageRecord[], isGmailConnected: boolean): string {
+/** Sign-in form for DASHBOARD_PASSWORD; same plain look as the dashboard. */
+export function renderLoginHtml(error = ''): string {
+  return `<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Sign in · Package Tracker</title>
+    <style>
+      body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif; margin: 20px; line-height: 1.4; color: #111; background: #fff; }
+      form { max-width: 320px; margin: 15vh auto 0; display: flex; flex-direction: column; gap: 10px; }
+      h1 { margin: 0 0 6px 0; font-size: 1.4rem; }
+      input, button { font: inherit; font-size: 1rem; padding: 8px 10px; border: 1px solid #777; border-radius: 2px; }
+      button { background: #eee; cursor: pointer; }
+      .error { color: #b91c1c; margin: 0; }
+      @media (prefers-color-scheme: dark) {
+        body { background: #121212; color: #e0e0e0; }
+        input, button { background: #262626; color: #eee; border-color: #555; }
+        .error { color: #fca5a5; }
+      }
+    </style>
+  </head>
+  <body>
+    <form method="post" action="/login">
+      <h1>Package Tracker</h1>
+      ${error ? `<p class="error">${escapeHtml(error)}</p>` : ''}
+      <input type="password" name="password" placeholder="Password" autocomplete="current-password" required autofocus>
+      <button type="submit">Sign in</button>
+    </form>
+  </body>
+</html>`;
+}
+
+export interface DashboardOptions {
+  /** A password is configured, so the header offers "Sign out". */
+  canSignOut?: boolean;
+}
+
+export function renderDashboardHtml(
+  packages: PackageRecord[],
+  isGmailConnected: boolean,
+  options: DashboardOptions = {}
+): string {
   // Hidden rows keep syncing and stay in the database; they just leave the three main tables
   const hidden = packages.filter((p) => p.isHidden);
   const visible = packages.filter((p) => !p.isHidden);
@@ -462,6 +504,9 @@ export function renderDashboardHtml(packages: PackageRecord[], isGmailConnected:
               : '<a href="/auth/google" class="action-btn" style="background: #1a73e8; color: white; text-decoration: none; font-weight: 500; font-size: 0.85em; padding: 6px 12px; border-radius: 4px; display: inline-flex; align-items: center;">🔗 Connect Gmail</a>'}
             <button id="sync-17track-btn" class="action-btn" onclick="trigger17TrackSync(this)" style="font-weight: 500;">↗ 17TRACK Sync</button>
             <button id="sync-btn" onclick="triggerSync(this)">↻ Sync Now</button>
+            ${options.canSignOut
+              ? '<form method="post" action="/logout" id="logout-form" style="margin: 0;"><button type="submit" class="action-btn">Sign out</button></form>'
+              : ''}
           </div>
         </header>
 

@@ -1,6 +1,16 @@
 import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert';
-import { initDb, closeDb, reconcilePackage, getAllPackages, getDb, getPackageById, insertFromCarrier } from '../src/db.ts';
+import {
+  initDb,
+  closeDb,
+  reconcilePackage,
+  getAllPackages,
+  getDb,
+  getPackageById,
+  insertFromCarrier,
+  setPackageMiscManual,
+  markMiscByTracking,
+} from '../src/db.ts';
 import { createServer } from '../src/server.ts';
 import type { AddressInfo } from 'node:net';
 import {
@@ -975,4 +985,69 @@ test('17TRACK repeating the data we already have counts as no change', async () 
   const [pkg] = getAllPackages();
   assert.strictEqual(pkg.latestLocation, 'LIEGE, AVALON, BE');
   assert.strictEqual(pkg.lastEventText, 'Arrived at sort facility');
+});
+
+test('a hand-made Manual order is not promoted back to Active by carrier sync', async () => {
+  process.env.SEVENTEENTRACK_EMAIL = 'user@test.com';
+  process.env.SEVENTEENTRACK_PASSWORD = 'password123';
+  const id = reconcilePackage({
+    threadId: 'th-pin', messageId: 'm-pin', receivedAtIso: '2026-11-01T10:00:00Z',
+    shipment: { isShipping: true, trackingNumber: 'LR296447985NL', merchant: 'AliExpress', itemSummary: 'Charger', status: 'shipped' },
+  }).id;
+
+  // The user moves a perfectly trackable parcel to Manual by hand
+  assert.ok(setPackageMiscManual(id!, true));
+  assert.strictEqual(getPackageById(id!)?.isMisc, true);
+
+  // 17TRACK happily tracks the code, which is exactly what used to drag the row back to Active
+  const listed = [{ FTrackInfoId: 'id-pin', FTrackNo: 'LR296447985NL', FTrackStateType: 2, FPackageState: 10, FCompleteUpdate: '2026-11-05 14:44:30' }];
+  mock17Track({ active: listed, archived: [] });
+  await syncCarrierStatuses();
+
+  const after = getPackageById(id!);
+  assert.strictEqual(after?.isMisc, true, 'the manual move must survive a sync that can track the code');
+  assert.strictEqual(after?.miscPinned, true);
+
+  // Sync's own demotion stays unpinned, so a code becoming trackable can still auto-promote
+  const other = reconcilePackage({
+    threadId: 'th-auto', messageId: 'm-auto', receivedAtIso: '2026-11-01T10:00:00Z',
+    shipment: { isShipping: true, trackingNumber: 'YT2630200704530542', merchant: 'MCHOSE', itemSummary: 'Mouse', status: 'shipped' },
+  }).id;
+  markMiscByTracking('YT2630200704530542');
+  assert.strictEqual(getPackageById(other!)?.isMisc, true);
+  mock17Track({
+    active: [{ FTrackInfoId: 'id-auto', FTrackNo: 'YT2630200704530542', FTrackStateType: 2, FPackageState: 10 }],
+    archived: [],
+  });
+  await syncCarrierStatuses();
+  assert.strictEqual(getPackageById(other!)?.isMisc, false, 'an unpinned Misc order still returns to Active');
+});
+
+test('a pinned Manual order carries the [misc] tag so a cold start restores it as Manual', async () => {
+  process.env.SEVENTEENTRACK_EMAIL = 'user@test.com';
+  process.env.SEVENTEENTRACK_PASSWORD = 'password123';
+  // The remark is the only per-code state that survives a Render deploy
+  assert.strictEqual(
+    format17TrackRemark({ merchant: 'Alza.cz', itemSummary: 'Keyboard', orderId: '1066044082', miscPinned: true }),
+    '[Alza.cz] Keyboard {1066044082} [misc]'
+  );
+  assert.strictEqual(
+    format17TrackRemark({ merchant: 'Alza.cz', itemSummary: 'Keyboard', orderId: '1066044082' }),
+    '[Alza.cz] Keyboard {1066044082}'
+  );
+
+  // Cold start: the code is active and perfectly trackable, but tagged [misc]
+  mock17Track({
+    active: [{
+      FTrackInfoId: 'id-cold', FTrackNo: 'LR296447985NL', FTrackStateType: 2, FPackageState: 10,
+      FRemark: '[Alza.cz] Keyboard {1066044082} [misc]',
+    }],
+    archived: [],
+  });
+  await rehydrateFrom17Track();
+
+  const [restored] = getAllPackages();
+  assert.strictEqual(restored.isMisc, true, 'a [misc]-tagged active code comes back as a Manual order');
+  assert.strictEqual(restored.miscPinned, true, 'and stays pinned, so the next sync does not undo it');
+  assert.strictEqual(restored.merchant, 'Alza.cz');
 });

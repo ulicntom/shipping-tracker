@@ -7,6 +7,7 @@ import {
   getAllPackages,
   getPackageById,
   setPackageTrackingNumber,
+  setPackageHidden,
   deletePackage,
   getDb,
 } from '../src/db.ts';
@@ -184,4 +185,68 @@ test('"+ Track" keeps the replaced (invalid) code as an alternate', () => {
   const swapped = getPackageById(pkg.id!)!;
   assert.strictEqual(swapped.trackingNumber, 'ALZA12345678');
   assert.deepStrictEqual(swapped.altTrackingNumbers, ['Z1234567890']);
+});
+
+test('server endpoints move a package to Manual and hide/unhide it', async () => {
+  const pkg = reconcilePackage({
+    threadId: 'th-ui', messageId: 'msg-ui', receivedAtIso: '2026-11-01T10:00:00.000Z',
+    shipment: { isShipping: true, trackingNumber: 'LR296447985NL', merchant: 'AliExpress', itemSummary: 'Charger', status: 'shipped' },
+  });
+  assert.strictEqual(pkg.isMisc, false);
+
+  const post = (path: string, body: unknown) =>
+    fetch(`${baseUrl}/api/packages/${pkg.id}${path}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+
+  const toManual = await post('/misc', { isMisc: true });
+  assert.strictEqual(toManual.status, 200);
+  assert.strictEqual(getPackageById(pkg.id!)?.isMisc, true);
+  assert.strictEqual(getPackageById(pkg.id!)?.miscPinned, true, 'the move is pinned against carrier sync');
+
+  // Back to Active, and the pin goes with it
+  await post('/misc', { isMisc: false });
+  assert.strictEqual(getPackageById(pkg.id!)?.isMisc, false);
+  assert.strictEqual(getPackageById(pkg.id!)?.miscPinned, false);
+
+  const hide = await post('/hidden', { hidden: true });
+  assert.strictEqual(hide.status, 200);
+  assert.strictEqual(getPackageById(pkg.id!)?.isHidden, true);
+  // Hiding is not deleting: the row is still there and still carries its code
+  assert.strictEqual(getPackageById(pkg.id!)?.trackingNumber, 'LR296447985NL');
+
+  await post('/hidden', { hidden: false });
+  assert.strictEqual(getPackageById(pkg.id!)?.isHidden, false);
+
+  const missing = await fetch(`${baseUrl}/api/packages/99999/hidden`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ hidden: true }),
+  });
+  assert.strictEqual(missing.status, 404);
+});
+
+test('hidden packages leave the three tables and come back from the Hidden section', async () => {
+  reconcilePackage({
+    threadId: 'th-shown', messageId: 'msg-shown', receivedAtIso: '2026-11-01T10:00:00.000Z',
+    shipment: { isShipping: true, trackingNumber: 'YT2630200704530542', merchant: 'MCHOSE', itemSummary: 'Visible mouse', status: 'shipped' },
+  });
+  const buried = reconcilePackage({
+    threadId: 'th-hidden', messageId: 'msg-hidden', receivedAtIso: '2026-11-01T10:00:00.000Z',
+    shipment: { isShipping: true, trackingNumber: 'LR296447985NL', merchant: 'AliExpress', itemSummary: 'Buried charger', status: 'shipped' },
+  });
+
+  let html = await (await fetch(baseUrl + '/')).text();
+  assert.ok(html.includes('Active Shipments (2)'));
+  assert.ok(!html.includes('Hidden ('), 'no Hidden section while nothing is hidden');
+
+  assert.ok(setPackageHidden(buried.id!, true));
+  html = await (await fetch(baseUrl + '/')).text();
+  assert.ok(html.includes('Active Shipments (1)'), 'the hidden row leaves the Active count');
+  assert.ok(html.includes('Hidden (1)'), 'and is reachable from the Hidden section');
+  assert.ok(html.includes('Buried charger'), 'its details are still rendered, inside that section');
+  assert.ok(html.includes('unhideRow'), 'with a way back');
+  // The visible one keeps its normal actions, and every row can be hidden
+  assert.ok(html.includes('moveToManual'));
+  assert.ok(html.includes('hideRow'));
 });

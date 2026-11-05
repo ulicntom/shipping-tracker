@@ -133,9 +133,12 @@ export function renderEventCell(pkg: PackageRecord): string {
 }
 
 export function renderDashboardHtml(packages: PackageRecord[], isGmailConnected: boolean): string {
-  const active = packages.filter((p) => p.status !== 'delivered' && !p.isMisc);
-  const misc = packages.filter((p) => p.status !== 'delivered' && p.isMisc);
-  const delivered = packages.filter((p) => p.status === 'delivered');
+  // Hidden rows keep syncing and stay in the database; they just leave the three main tables
+  const hidden = packages.filter((p) => p.isHidden);
+  const visible = packages.filter((p) => !p.isHidden);
+  const active = visible.filter((p) => p.status !== 'delivered' && !p.isMisc);
+  const misc = visible.filter((p) => p.status !== 'delivered' && p.isMisc);
+  const delivered = visible.filter((p) => p.status === 'delivered');
 
   const formatStatus = (s: string) => {
     switch (s) {
@@ -214,6 +217,8 @@ export function renderDashboardHtml(packages: PackageRecord[], isGmailConnected:
         <div class="actions">
           ${p.status === 'delivered' ? button(p, '↩ Revert', 'revertStatus', 'btn-revert') : button(p, 'Mark Delivered', 'markDelivered')}
           ${p.orderId ? '' : button(p, 'Set order #', 'promptSetOrder', 'btn-sec', 'Link to an order; merges rows of the same order')}
+          ${p.status === 'delivered' ? '' : button(p, '→ Manual', 'moveToManual', 'btn-sec', 'Move to Manual orders; carrier sync will not move it back')}
+          ${button(p, '⊘ Hide', 'hideRow', 'btn-sec', 'Hide from the dashboard; it keeps syncing and can be unhidden')}
         </div>`,
     },
   ];
@@ -245,6 +250,7 @@ export function renderDashboardHtml(packages: PackageRecord[], isGmailConnected:
           ${button(p, 'Delivered', 'markDelivered')}
           ${button(p, '+ Track', 'promptAddTracking', 'btn-sec', 'Assign carrier tracking code')}
           ${p.orderId ? '' : button(p, 'Set order #', 'promptSetOrder', 'btn-sec', 'Link to an order; merges rows of the same order')}
+          ${button(p, '⊘ Hide', 'hideRow', 'btn-sec', 'Hide from the dashboard; it keeps syncing and can be unhidden')}
           ${button(p, '✕', 'deleteOrder', 'btn-del', 'Delete order')}
         </div>`,
     },
@@ -300,6 +306,7 @@ export function renderDashboardHtml(packages: PackageRecord[], isGmailConnected:
           .event-headline { font-weight: 500; font-size: 0.85rem; }
           .event-meta { font-size: 0.78rem; color: #555; margin-top: 2px; }
           .times-cell { font-size: 0.78rem; color: #555; line-height: 1.5; white-space: nowrap; }
+          .hidden-box > summary { cursor: pointer; font-size: 1.1rem; font-weight: 600; margin-bottom: 4px; }
           .time-label { display: inline-block; min-width: 54px; color: #999; }
           .event-details { cursor: pointer; }
           .event-details summary { list-style: none; outline: none; }
@@ -472,6 +479,34 @@ export function renderDashboardHtml(packages: PackageRecord[], isGmailConnected:
           ${renderTable(delivered, deliveredColumns, 'No delivered shipments recorded yet.')}
         </section>
 
+        ${
+          hidden.length > 0
+            ? `<section>
+          <details class="hidden-box">
+            <summary>Hidden (${hidden.length})</summary>
+            <p class="meta-text">Still synced and still in the database, just kept off the tables above.</p>
+            ${renderTable(
+              hidden,
+              [
+                { header: 'Status', width: '120px', cell: (p) => formatStatus(p.status) },
+                { header: 'Merchant', cell: (p) => `<strong>${escapeHtml(p.merchant || 'Unknown')}</strong>` },
+                { header: 'Items', cell: (p) => escapeHtml(p.itemSummary || 'Package Shipment') },
+                { header: 'Tracking / Reference', cell: renderTrackingCell },
+                { header: 'Location / Event', cell: renderEventCell },
+                { header: 'Times', width: '165px', cell: timesCell },
+                {
+                  header: 'Actions',
+                  width: '100px',
+                  cell: (p) => `<div class="actions">${button(p, '↺ Unhide', 'unhideRow', 'btn-sec', 'Show on the dashboard again')}</div>`,
+                },
+              ],
+              'Nothing hidden.'
+            )}
+          </details>
+        </section>`
+            : ''
+        }
+
         <script>
           async function trigger17TrackSync(btn) {
             btn.disabled = true;
@@ -597,6 +632,41 @@ export function renderDashboardHtml(packages: PackageRecord[], isGmailConnected:
             } catch (err) {
               alert('Error: ' + err.message);
             }
+          }
+
+          async function postAction(btn, path, body, failure) {
+            const id = btn.getAttribute('data-id');
+            btn.disabled = true;
+            try {
+              const res = await fetch('/api/packages/' + id + path, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(body),
+              });
+              if (res.ok) {
+                window.location.reload();
+              } else {
+                alert(failure + ': ' + (await res.text()));
+                btn.disabled = false;
+              }
+            } catch (err) {
+              alert(failure + ': ' + err.message);
+              btn.disabled = false;
+            }
+          }
+
+          async function moveToManual(btn) {
+            const name = btn.getAttribute('data-name') || 'Package';
+            if (!confirm('Move "' + name + '" to Manual orders?\\n\\nIts status becomes manual and carrier sync will not move it back to Active.')) return;
+            await postAction(btn, '/misc', { isMisc: true }, 'Failed to move to Manual');
+          }
+
+          async function hideRow(btn) {
+            await postAction(btn, '/hidden', { hidden: true }, 'Failed to hide');
+          }
+
+          async function unhideRow(btn) {
+            await postAction(btn, '/hidden', { hidden: false }, 'Failed to unhide');
           }
 
           async function deleteOrder(btn) {

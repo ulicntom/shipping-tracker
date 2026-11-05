@@ -1,7 +1,17 @@
 import http from 'node:http';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { initDb, getAllPackages, setPackageStatus, setPackageTrackingNumber, setPackageOrderId, deletePackage, getTokens } from './db.ts';
+import {
+  initDb,
+  getAllPackages,
+  setPackageStatus,
+  setPackageTrackingNumber,
+  setPackageOrderId,
+  setPackageMiscManual,
+  setPackageHidden,
+  deletePackage,
+  getTokens,
+} from './db.ts';
 import { importDbPackagesTo17Track, rehydrateFrom17Track } from './carrier.ts';
 import { syncPipeline } from './pipeline.ts';
 import { buildAuthUrl, exchangeCodeForTokens, getOAuthClient } from './oauth.ts';
@@ -125,7 +135,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     return sendJson(res, 200, getAllPackages());
   }
 
-  const pkgMatch = url.pathname.match(/^\/api\/packages\/([0-9]+)(?:\/(status|tracking|order))?$/);
+  const pkgMatch = url.pathname.match(/^\/api\/packages\/([0-9]+)(?:\/(status|tracking|order|misc|hidden))?$/);
   if (pkgMatch) {
     const id = Number(pkgMatch[1]);
     const action = pkgMatch[2];
@@ -156,6 +166,23 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       return merged
         ? sendJson(res, 200, { success: true, package: merged })
         : sendJson(res, 404, { error: 'Package not found or order number invalid' });
+    }
+
+    // Move between Active and Manual by hand. The choice is pinned, so the next carrier sync does
+    // not promote a trackable parcel straight back to Active.
+    if (req.method === 'POST' && action === 'misc') {
+      const { isMisc = true } = await readJson<{ isMisc: boolean }>(req);
+      return setPackageMiscManual(id, Boolean(isMisc))
+        ? sendJson(res, 200, { success: true, id, isMisc: Boolean(isMisc) })
+        : sendJson(res, 404, { error: 'Package not found' });
+    }
+
+    // Hide from the dashboard without deleting: the row keeps syncing and can be brought back
+    if (req.method === 'POST' && action === 'hidden') {
+      const { hidden = true } = await readJson<{ hidden: boolean }>(req);
+      return setPackageHidden(id, Boolean(hidden))
+        ? sendJson(res, 200, { success: true, id, hidden: Boolean(hidden) })
+        : sendJson(res, 404, { error: 'Package not found' });
     }
 
     if (req.method === 'DELETE' && !action) {

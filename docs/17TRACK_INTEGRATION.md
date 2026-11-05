@@ -77,7 +77,7 @@ The remark ("memo" in the 17TRACK app) is the only per-code storage outside the 
 ```
 
 - **Every part is optional.** The order ID is what lets a restored code match its order's emails, and lets the rebuild merge codes of the same order into one package.
-- **Tags:** `[moved to X]` marks an earlier code of package X, and `[misc]` marks an archived Misc order, which is restored as Misc rather than delivered. A package with no details at all gets just `[misc]`.
+- **Tags:** `[moved to X]` marks an earlier code of package X, and `[misc]` marks a Manual order, which is restored as Manual rather than as a shipment. It is written both on an **archived** Misc order (so it does not come back as delivered) and on a still-**active** code the user moved to Manual by hand (so the restore does not treat a trackable parcel as a shipment). A package with no details at all gets just `[misc]`.
 - **Brackets in a merchant name** become `( )`, and braces are removed from order IDs, because they're the remark's own delimiters. A `#` in an item name is kept as text.
 - **Older remarks** without an order ID (`[Merchant] Item`) and old `[Merchant] Order #123` labels still parse.
 - **Restored codes with no order ID** (e.g. ones archived before this format) can be linked by hand with the dashboard's **Set order #** button, which merges them into the order's package.

@@ -13,6 +13,7 @@ import {
   hasPackageWithTracking,
   insertFromCarrier,
   markMiscByTracking,
+  markMiscPinnedByTracking,
   markPackageRegistered,
   updatePackageFromCarrier,
 } from './db.ts';
@@ -162,8 +163,12 @@ export function format17TrackRemark(pkg: {
   merchant?: string | null;
   itemSummary?: string | null;
   orderId?: string | null;
+  miscPinned?: boolean | null;
 }): string {
-  return buildRemark(pkg);
+  // A hand-made Manual order keeps the "[misc]" tag, so a cold start restores it as Manual rather
+  // than as an Active shipment: the database is wiped on every deploy and remarks are the only
+  // per-code state that survives one.
+  return buildRemark(pkg, pkg.miscPinned ? 'misc' : undefined);
 }
 
 const REMARK_TAG = /\s*\[(moved to ([A-Za-z0-9]+)|misc)\]\s*$/;
@@ -551,7 +556,7 @@ export async function sync17TrackBuyer(
     const pkg = requested.has(num) ? null : getPackageByTracking(num);
 
     // A Misc order whose code 17TRACK can track after all (e.g. the carrier scanned it): back to Active
-    if (pkg?.isMisc && pkg.status !== 'delivered' && state === 'tracked') {
+    if (pkg?.isMisc && !pkg.miscPinned && pkg.status !== 'delivered' && state === 'tracked') {
       setPackageMisc(pkg.id!, false);
       requested.add(num);
       console.log(`[17TRACK] ${num} is trackable now: moving back to Active`);
@@ -767,8 +772,10 @@ export async function rehydrateFrom17Track(): Promise<{ rehydrated: number }> {
         alternates.push({ alternate: trackNo(item), primary: movedTo });
         continue;
       }
-      // Archived by us as a Misc order ("[misc]"): it was never delivered
-      const archivedMisc = isArchived && isMiscRemark(item.FRemark);
+      // "[misc]" means Manual: archived by us as a Misc order (never delivered), or still active
+      // because the user moved a perfectly trackable parcel to Manual by hand
+      const taggedMisc = isMiscRemark(item.FRemark);
+      const archivedMisc = isArchived && taggedMisc;
       const update = parseTrackItem(item, { archived: isArchived && !archivedMisc });
       if (archivedMisc) update.status = 'ordered';
       const state = trackState(item);
@@ -777,7 +784,8 @@ export async function rehydrateFrom17Track(): Promise<{ rehydrated: number }> {
         if ((isArchived && !archivedMisc) || state === 'tracked') updatePackageFromCarrier(update);
       } else {
         insertFromCarrier(update, parseRemark(item.FRemark));
-        if (archivedMisc || (!isArchived && isConfirmedInvalid(item))) markMiscByTracking(update.trackingNumber);
+        if (taggedMisc) markMiscPinnedByTracking(update.trackingNumber);
+        else if (!isArchived && isConfirmedInvalid(item)) markMiscByTracking(update.trackingNumber);
         rehydrated++;
       }
     }

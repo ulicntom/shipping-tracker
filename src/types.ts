@@ -89,6 +89,10 @@ export interface PackageRecord {
   eventsJson?: string | null;
   /** When the carrier was last queried (17TRACK's `FCompleteUpdate`), not when we last synced. */
   carrierCheckedAtIso?: string | null;
+  /** Hidden from the dashboard by the user; still synced, still in the database. */
+  isHidden?: boolean;
+  /** The user put this in Manual by hand, so carrier sync must not promote it back to Active. */
+  miscPinned?: boolean;
 }
 
 export interface CarrierWebhookUpdate {

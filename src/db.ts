@@ -36,6 +36,8 @@ const PACKAGE_COLUMN_MIGRATIONS: Array<[name: string, definition: string]> = [
   ['last_event_time_iso', 'TEXT'],
   ['events_json', 'TEXT'],
   ['carrier_checked_at_iso', 'TEXT'],
+  ['is_hidden', 'INTEGER NOT NULL DEFAULT 0'],
+  ['misc_pinned', 'INTEGER NOT NULL DEFAULT 0'],
 ];
 
 export function initDb(dbPath: string = process.env.TRACKER_DB_PATH || 'tracker.sqlite'): DatabaseSync {
@@ -95,7 +97,9 @@ export function initDb(dbPath: string = process.env.TRACKER_DB_PATH || 'tracker.
       last_event_text TEXT,
       last_event_time_iso TEXT,
       events_json TEXT,
-      carrier_checked_at_iso TEXT
+      carrier_checked_at_iso TEXT,
+      is_hidden INTEGER NOT NULL DEFAULT 0,
+      misc_pinned INTEGER NOT NULL DEFAULT 0
     );
   `);
 
@@ -219,6 +223,8 @@ interface PackageRow {
   last_event_time_iso: string | null;
   events_json: string | null;
   carrier_checked_at_iso: string | null;
+  is_hidden: number;
+  misc_pinned: number;
 }
 
 type PackageFields = Partial<Omit<PackageRow, 'id'>>;
@@ -263,6 +269,8 @@ function toRecord(row: PackageRow): PackageRecord {
     lastEventTimeIso: row.last_event_time_iso,
     eventsJson: row.events_json,
     carrierCheckedAtIso: row.carrier_checked_at_iso,
+    isHidden: Boolean(row.is_hidden),
+    miscPinned: Boolean(row.misc_pinned),
   };
 }
 
@@ -712,6 +720,7 @@ export function setPackageStatus(id: number, status: PackageStatus): boolean {
   );
 }
 
+/** Carrier sync's own demotion/promotion. Never touches `misc_pinned`: that is the user's call. */
 export function setPackageMisc(id: number, isMisc: boolean): boolean {
   return (
     getDb()
@@ -720,10 +729,38 @@ export function setPackageMisc(id: number, isMisc: boolean): boolean {
   );
 }
 
+/**
+ * Manual move between Active and Manual from the UI. Pins the choice, because carrier sync moves a
+ * Misc order back to Active as soon as 17TRACK can track its code — which would undo the move
+ * within 30 minutes. The code keeps syncing; it just stops deciding which table the row lives in.
+ */
+export function setPackageMiscManual(id: number, isMisc: boolean): boolean {
+  return (
+    getDb()
+      .prepare('UPDATE packages SET is_misc = ?, misc_pinned = ?, updated_at_iso = ? WHERE id = ?')
+      .run(isMisc ? 1 : 0, isMisc ? 1 : 0, new Date().toISOString(), id).changes > 0
+  );
+}
+
+/** Hides a row from the dashboard without deleting it. Reversible from the "hidden" section. */
+export function setPackageHidden(id: number, hidden: boolean): boolean {
+  return (
+    getDb()
+      .prepare('UPDATE packages SET is_hidden = ?, updated_at_iso = ? WHERE id = ?')
+      .run(hidden ? 1 : 0, new Date().toISOString(), id).changes > 0
+  );
+}
+
 /** Moves the package with this tracking number to Misc (e.g. 17TRACK cannot track it). */
 export function markMiscByTracking(trackingNumber: string): boolean {
   const row = findByTracking(trackingNumber);
   return row ? setPackageMisc(row.id, true) : false;
+}
+
+/** Restores a hand-made Manual order (a "[misc]"-tagged code) after a cold start, pin included. */
+export function markMiscPinnedByTracking(trackingNumber: string): boolean {
+  const row = findByTracking(trackingNumber);
+  return row ? setPackageMiscManual(row.id, true) : false;
 }
 
 /**
@@ -743,6 +780,7 @@ export function setPackageTrackingNumber(id: number, trackingNumber: string): bo
     tracking_number: clean,
     alt_tracking_numbers: formatAltTracking(alternates),
     is_misc: 0,
+    misc_pinned: 0,
     status: 'shipped',
     tracker_registered: 0,
     updated_at_iso: new Date().toISOString(),

@@ -250,3 +250,42 @@ test('hidden packages leave the three tables and come back from the Hidden secti
   assert.ok(html.includes('moveToManual'));
   assert.ok(html.includes('hideRow'));
 });
+
+test('a package moved to Manual keeps its tracking number, visibly, and can go back', async () => {
+  const pkg = reconcilePackage({
+    threadId: 'th-keep', messageId: 'msg-keep', receivedAtIso: '2026-11-01T10:00:00.000Z',
+    shipment: {
+      isShipping: true, trackingNumber: 'DR4631417236E', altTrackingNumbers: ['AP00100104770983'],
+      orderId: '3077428918307671', merchant: 'AliExpress', itemSummary: 'DualShock port', status: 'shipped',
+    },
+  });
+
+  await fetch(`${baseUrl}/api/packages/${pkg.id}/misc`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ isMisc: true }),
+  });
+
+  // The code is still on the row...
+  const row = getPackageById(pkg.id!);
+  assert.strictEqual(row?.isMisc, true);
+  assert.strictEqual(row?.trackingNumber, 'DR4631417236E');
+
+  // ...and the Manual table shows it rather than collapsing the row to its order ID
+  const html = await (await fetch(baseUrl + '/')).text();
+  const manual = html.slice(html.indexOf('Misc / Manual Orders'), html.indexOf('Delivered ('));
+  assert.ok(manual.includes('DR4631417236E'), manual);
+  assert.ok(manual.includes('t.17track.net'), 'with its 17TRACK link');
+  assert.ok(manual.includes('AP00100104770983'), 'and its alternate code');
+  assert.ok(manual.includes('3077428918307671'), 'and its order ID');
+  // It already has a code, so offer the way back instead of "+ Track"
+  assert.ok(manual.includes('moveToActive'), manual);
+  assert.ok(!manual.includes('promptAddTracking'), 'no "+ Track" on a row that already has a code');
+
+  // A Manual order with no code keeps "+ Track"
+  const bare = reconcilePackage({
+    threadId: 'th-bare', messageId: 'msg-bare', receivedAtIso: '2026-11-01T10:00:00.000Z',
+    shipment: { isShipping: true, orderId: '1066044082', merchant: 'Alza.cz', itemSummary: 'Keyboard', status: 'ordered' },
+  });
+  assert.strictEqual(bare.isMisc, true);
+  const html2 = await (await fetch(baseUrl + '/')).text();
+  assert.ok(html2.slice(html2.indexOf('Misc / Manual Orders'), html2.indexOf('Delivered (')).includes('promptAddTracking'));
+});

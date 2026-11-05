@@ -237,10 +237,9 @@ export function renderDashboardHtml(packages: PackageRecord[], isGmailConnected:
       header: 'Description / Email Update',
       cell: (p) => `<div class="event-headline misc-note">${escapeHtml(p.lastEventText || p.itemSummary || '—')}</div>`,
     },
-    {
-      header: 'Reference / Order ID',
-      cell: (p) => `<code class="ref-only">#${escapeHtml(p.orderId || p.trackingNumber || 'Manual')}</code>`,
-    },
+    // A package moved to Manual by hand still has its tracking number: render it the same way as
+    // an active row (link, alternates, order ID) instead of collapsing the row to its order ID
+    { header: 'Tracking / Reference', cell: renderTrackingCell },
     { header: 'Email update', width: '130px', cell: updatedCell },
     {
       header: 'Actions',
@@ -248,7 +247,11 @@ export function renderDashboardHtml(packages: PackageRecord[], isGmailConnected:
       cell: (p) => `
         <div class="actions">
           ${button(p, 'Delivered', 'markDelivered')}
-          ${button(p, '+ Track', 'promptAddTracking', 'btn-sec', 'Assign carrier tracking code')}
+          ${
+            p.trackingNumber
+              ? button(p, '→ Active', 'moveToActive', 'btn-sec', 'Move back to Active shipments and let carrier sync drive it again')
+              : button(p, '+ Track', 'promptAddTracking', 'btn-sec', 'Assign carrier tracking code')
+          }
           ${p.orderId ? '' : button(p, 'Set order #', 'promptSetOrder', 'btn-sec', 'Link to an order; merges rows of the same order')}
           ${button(p, '⊘ Hide', 'hideRow', 'btn-sec', 'Hide from the dashboard; it keeps syncing and can be unhidden')}
           ${button(p, '✕', 'deleteOrder', 'btn-del', 'Delete order')}
@@ -659,6 +662,10 @@ export function renderDashboardHtml(packages: PackageRecord[], isGmailConnected:
             const name = btn.getAttribute('data-name') || 'Package';
             if (!confirm('Move "' + name + '" to Manual orders?\\n\\nIts status becomes manual and carrier sync will not move it back to Active.')) return;
             await postAction(btn, '/misc', { isMisc: true }, 'Failed to move to Manual');
+          }
+
+          async function moveToActive(btn) {
+            await postAction(btn, '/misc', { isMisc: false }, 'Failed to move to Active');
           }
 
           async function hideRow(btn) {

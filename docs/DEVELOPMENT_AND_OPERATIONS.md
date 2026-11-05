@@ -42,11 +42,21 @@ Copy `.env.example` to `.env`.
 - **The disk is ephemeral.** The SQLite file is lost on every deploy or restart. `GMAIL_REFRESH_TOKEN` restores Gmail access, and `rehydrateFrom17Track()` rebuilds the packages from your 17TRACK account. Misc orders (which aren't in 17TRACK) come back as the 30-day Gmail lookback reprocesses their emails.
 - **Free instances sleep when idle.** To keep the 30-minute sync running, point an uptime monitor at `GET /api/health`. `GET /api/sync` no longer exists; syncs are `POST`-only and need the password.
 
+## Installing on Android
+
+The dashboard is a PWA: open the deployed URL in Chrome on the phone, sign in, then tap **⤓ Install app** in the header (or Chrome menu › *Install app*). It launches from the home screen without the browser bar and stays signed in for 90 days (renewed as you use it).
+
+- **HTTPS is required** for installation and the service worker (Render provides it; `localhost` also works for testing).
+- **Offline / cold start**: `public/sw.js` keeps the last dashboard. If the server doesn't answer within 4 s (offline, or a sleeping Render instance), that copy is shown with a banner, and the page reloads itself once `/api/health` answers. Actions still need the server.
+- **Updating the app**: deploys reach the phone on its own. `sw.js` and `app.js` are revalidated on every load. Bump `VERSION` in `sw.js` when you change the precached file list.
+- **Signing out** clears the cached dashboard from the device.
+
 `scripts/shipping-tracker.service` is a systemd unit for running on your own machine or a VPS instead.
 
 ## Troubleshooting
 
-- **Dashboard buttons do nothing**: the inline client script failed to parse. `npm test` checks it with `node:vm`.
+- **Dashboard buttons do nothing**: `public/app.js` failed to parse or load. `npm test` checks it with `node:vm`.
+- **The installed app shows old data**: the banner means the server didn't answer. If it never clears, check `/api/health` in a browser. For a stuck service worker, use Chrome › Site settings › *Clear & reset*.
 - **Gemini 429/503 or timeouts**: nothing to do. Emails in failed batches stay unprocessed and are retried on every sync until Gemini is back. Only an email that Gemini answers *around* (it is left out of a successful response) is given up on, after 3 syncs.
 - **Gmail token expired or revoked**: run `npm run auth` locally (or use Connect Gmail on the dashboard), then update `GMAIL_REFRESH_TOKEN` on the host from `npm run print-token`.
 - **17TRACK statuses stop updating**: the buyer API is unofficial; see `docs/17TRACK_INTEGRATION.md`.

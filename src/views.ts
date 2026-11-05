@@ -576,7 +576,7 @@ export function renderDashboardHtml(
               : '<a href="/auth/google" class="action-btn" style="background: #1a73e8; color: white; text-decoration: none; font-weight: 500; font-size: 0.85em; padding: 6px 12px; border-radius: 4px; display: inline-flex; align-items: center;">🔗 Connect Gmail</a>'}
             <button id="install-btn" class="action-btn btn-sec" onclick="installApp(this)" hidden>⤓ Install app</button>
             <button id="sync-17track-btn" class="action-btn" onclick="trigger17TrackSync(this)" style="font-weight: 500;">↗ 17TRACK<span class="wide-only"> Sync</span></button>
-            <button id="sync-btn" onclick="triggerSync(this)">↻ Sync<span class="wide-only"> Now</span></button>
+            <button id="sync-btn" class="action-btn" onclick="triggerSync(this)" style="font-weight: 500;">↻ Sync<span class="wide-only"> Now</span></button>
             ${options.canSignOut
               ? '<form method="post" action="/logout" id="logout-form" style="margin: 0;"><button type="submit" class="action-btn">Sign out</button></form>'
               : ''}

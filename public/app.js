@@ -3,8 +3,8 @@
 
 async function trigger17TrackSync(btn) {
   btn.disabled = true;
-  const original = btn.textContent;
-  btn.textContent = 'Syncing 17TRACK...';
+  const original = btn.innerHTML; // keeps the label's wide-only span
+  btn.textContent = 'Syncing…';
   try {
     const res = await fetch('/api/sync-17track', { method: 'POST' });
     const data = await res.json();
@@ -18,13 +18,14 @@ async function trigger17TrackSync(btn) {
     alert('17TRACK Sync error: ' + err.message);
   } finally {
     btn.disabled = false;
-    btn.textContent = original;
+    btn.innerHTML = original;
   }
 }
 
 async function triggerSync(btn) {
   btn.disabled = true;
-  btn.textContent = 'Syncing...';
+  const original = btn.innerHTML;
+  btn.textContent = 'Syncing…';
   try {
     const res = await fetch('/api/sync', { method: 'POST' });
     if (res.ok) {
@@ -36,7 +37,7 @@ async function triggerSync(btn) {
     alert('Sync error: ' + err.message);
   } finally {
     btn.disabled = false;
-    btn.textContent = '↻ Sync Now';
+    btn.innerHTML = original;
   }
 }
 

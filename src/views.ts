@@ -380,6 +380,8 @@ export function renderDashboardHtml(
           .event-timeline { margin: 6px 0 0 0; padding-left: 14px; font-size: 0.78rem; color: #555; list-style-type: circle; }
           .event-timeline li { margin-bottom: 3px; }
           .cp-time { color: #888; margin-right: 4px; font-variant-numeric: tabular-nums; }
+          .header-actions { display: flex; gap: 8px; align-items: center; }
+          .narrow-only { display: none; }
           header {
             display: flex;
             justify-content: space-between;
@@ -524,8 +526,15 @@ export function renderDashboardHtml(
              its header label, actions last), so nothing ever scrolls sideways. */
           @media (max-width: 720px) {
             body { margin: 12px; }
-            header { flex-wrap: wrap; gap: 8px; }
-            header > div:last-child { flex-wrap: wrap; }
+            /* Title and buttons share one row; long labels, the Gmail badge and the explanations go */
+            .wide-only, .gmail-ok, hr { display: none !important; }
+            .narrow-only { display: inline; }
+            header { gap: 8px; margin-bottom: 4px; }
+            h1 { font-size: 1rem; white-space: nowrap; }
+            .header-actions { flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+            .header-actions button, .header-actions .action-btn { font-size: 12px; padding: 4px 7px; min-height: 32px; }
+            .summary-box { font-size: 0.8rem; margin-bottom: 4px; }
+            h2 { margin: 14px 0 6px 0; }
             table, tbody, tr, td { display: block; }
             table { border: 0; margin-bottom: 16px; }
             thead { display: none; }
@@ -559,15 +568,15 @@ export function renderDashboardHtml(
         </div>
         <header>
           <div>
-            <h1>Package Tracker</h1>
+            <h1><span class="wide-only">Package Tracker</span><span class="narrow-only">Packages</span></h1>
           </div>
-          <div style="display: flex; gap: 8px; align-items: center;">
+          <div class="header-actions">
             ${isGmailConnected
-              ? '<span style="color: #2e7d32; font-size: 0.85em; font-weight: 600; padding: 4px 8px; background: rgba(46, 125, 50, 0.1); border-radius: 4px;">✔ Gmail Connected</span>'
+              ? '<span class="gmail-ok" style="color: #2e7d32; font-size: 0.85em; font-weight: 600; padding: 4px 8px; background: rgba(46, 125, 50, 0.1); border-radius: 4px;">✔ Gmail Connected</span>'
               : '<a href="/auth/google" class="action-btn" style="background: #1a73e8; color: white; text-decoration: none; font-weight: 500; font-size: 0.85em; padding: 6px 12px; border-radius: 4px; display: inline-flex; align-items: center;">🔗 Connect Gmail</a>'}
             <button id="install-btn" class="action-btn btn-sec" onclick="installApp(this)" hidden>⤓ Install app</button>
-            <button id="sync-17track-btn" class="action-btn" onclick="trigger17TrackSync(this)" style="font-weight: 500;">↗ 17TRACK Sync</button>
-            <button id="sync-btn" onclick="triggerSync(this)">↻ Sync Now</button>
+            <button id="sync-17track-btn" class="action-btn" onclick="trigger17TrackSync(this)" style="font-weight: 500;">↗ 17TRACK<span class="wide-only"> Sync</span></button>
+            <button id="sync-btn" onclick="triggerSync(this)">↻ Sync<span class="wide-only"> Now</span></button>
             ${options.canSignOut
               ? '<form method="post" action="/logout" id="logout-form" style="margin: 0;"><button type="submit" class="action-btn">Sign out</button></form>'
               : ''}
@@ -576,9 +585,9 @@ export function renderDashboardHtml(
 
         <div class="summary-box">
           Tracking <strong>${packages.length}</strong> packages (${active.length} active, ${misc.length} misc, ${delivered.length} delivered).
-          Auto-sync runs every 30 minutes; it can only show what 17TRACK already has, and 17TRACK
+          <span class="wide-only">Auto-sync runs every 30 minutes; it can only show what 17TRACK already has, and 17TRACK
           re-queries carriers on its own schedule (the <strong>checked</strong> time).
-          Times in ${escapeHtml(displayTz())}.
+          Times in ${escapeHtml(displayTz())}.</span>
         </div>
 
         <hr>
@@ -590,7 +599,7 @@ export function renderDashboardHtml(
 
         <section>
           <h2>Misc / Manual Orders (${misc.length})</h2>
-          <p class="meta-text" style="margin-top: -6px; margin-bottom: 10px;">Untracked orders, pickup codes, or items unsupported by 17TRACK. Descriptions update from email; status is manual.</p>
+          <p class="meta-text wide-only" style="margin-top: -6px; margin-bottom: 10px;">Untracked orders, pickup codes, or items unsupported by 17TRACK. Descriptions update from email; status is manual.</p>
           ${renderTable(misc, miscColumns, 'No miscellaneous or untracked orders.')}
         </section>
 

@@ -6,7 +6,7 @@
 // API calls are never cached: every action needs the live server.
 'use strict';
 
-const VERSION = 'v1';
+const VERSION = 'v2';
 const STATIC_CACHE = `static-${VERSION}`;
 const PAGE_CACHE = 'pages'; // not versioned, so an app update keeps the offline copy
 const DASHBOARD_TIMEOUT_MS = 4000;

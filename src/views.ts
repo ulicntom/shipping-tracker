@@ -178,6 +178,9 @@ export function renderDashboardHtml(
   isGmailConnected: boolean,
   options: DashboardOptions = {}
 ): string {
+  // The installed app may show this page again from its offline cache; app.js compares this
+  // time with the clock to tell a cached copy from a fresh one.
+  const renderedAtIso = new Date().toISOString();
   // Hidden rows keep syncing and stay in the database; they just leave the three main tables
   const hidden = packages.filter((p) => p.isHidden);
   const visible = packages.filter((p) => !p.isHidden);
@@ -319,6 +322,10 @@ export function renderDashboardHtml(
         <meta charset="utf-8">
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <title>Package Tracker</title>
+        <link rel="manifest" href="/manifest.webmanifest">
+        <link rel="icon" href="/icons/icon.svg" type="image/svg+xml">
+        <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+        <meta name="theme-color" content="#121212" media="(prefers-color-scheme: dark)">
         <script src="/app.js" defer></script>
         <style>
           body {
@@ -496,6 +503,23 @@ export function renderDashboardHtml(
             .btn-del:hover { background: #4f1d1d; }
           }
 
+          [hidden] { display: none !important; }
+          .stale-banner {
+            font-size: 0.85rem;
+            background: #fffbeb;
+            border: 1px solid #d97706;
+            color: #92400e;
+            padding: 6px 10px;
+            margin-bottom: 12px;
+            display: flex;
+            gap: 8px;
+            align-items: center;
+            flex-wrap: wrap;
+          }
+          @media (prefers-color-scheme: dark) {
+            .stale-banner { background: #2a2215; border-color: #f59e0b; color: #fbbf24; }
+          }
+
           /* Phones: each row becomes a stacked block (Status + Merchant on top, then each cell under
              its header label, actions last), so nothing ever scrolls sideways. */
           @media (max-width: 720px) {
@@ -528,7 +552,11 @@ export function renderDashboardHtml(
           }
         </style>
       </head>
-      <body>
+      <body data-rendered-at="${renderedAtIso}">
+        <div id="stale-banner" class="stale-banner" hidden>
+          Offline or server waking up: showing data from ${escapeHtml(formatShortTime(renderedAtIso))}.
+          <button type="button" class="action-btn" onclick="window.location.reload()">Reload</button>
+        </div>
         <header>
           <div>
             <h1>Package Tracker</h1>
@@ -537,6 +565,7 @@ export function renderDashboardHtml(
             ${isGmailConnected
               ? '<span style="color: #2e7d32; font-size: 0.85em; font-weight: 600; padding: 4px 8px; background: rgba(46, 125, 50, 0.1); border-radius: 4px;">✔ Gmail Connected</span>'
               : '<a href="/auth/google" class="action-btn" style="background: #1a73e8; color: white; text-decoration: none; font-weight: 500; font-size: 0.85em; padding: 6px 12px; border-radius: 4px; display: inline-flex; align-items: center;">🔗 Connect Gmail</a>'}
+            <button id="install-btn" class="action-btn btn-sec" onclick="installApp(this)" hidden>⤓ Install app</button>
             <button id="sync-17track-btn" class="action-btn" onclick="trigger17TrackSync(this)" style="font-weight: 500;">↗ 17TRACK Sync</button>
             <button id="sync-btn" onclick="triggerSync(this)">↻ Sync Now</button>
             ${options.canSignOut

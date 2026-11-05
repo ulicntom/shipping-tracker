@@ -186,3 +186,87 @@ async function deleteOrder(btn) {
     alert('Error: ' + err.message);
   }
 }
+
+// ---------------------------------------------------------------------------
+// Installed app (PWA): service worker, install button, stale-page banner, sign-out
+// ---------------------------------------------------------------------------
+
+const STALE_AFTER_MS = 2 * 60 * 1000;
+const HEALTH_POLL_MS = 5000;
+const HEALTH_POLL_LIMIT_MS = 5 * 60 * 1000;
+
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('/sw.js').catch((err) => console.warn('Service worker registration failed:', err));
+}
+
+// Chrome offers installation through this event; the button stays hidden when it never fires
+// (already installed, unsupported browser, or running as the installed app).
+let installPrompt = null;
+window.addEventListener('beforeinstallprompt', (event) => {
+  event.preventDefault();
+  installPrompt = event;
+  const btn = document.getElementById('install-btn');
+  if (btn) btn.hidden = false;
+});
+window.addEventListener('appinstalled', () => {
+  installPrompt = null;
+  const btn = document.getElementById('install-btn');
+  if (btn) btn.hidden = true;
+});
+
+async function installApp(btn) {
+  if (!installPrompt) return;
+  btn.hidden = true;
+  await installPrompt.prompt();
+  installPrompt = null;
+}
+
+function pageAgeMs() {
+  const renderedAt = Date.parse(document.body.dataset.renderedAt || '');
+  return Number.isNaN(renderedAt) ? 0 : Date.now() - renderedAt;
+}
+
+/**
+ * An old page means the service worker served its cached copy (offline, or the server is still
+ * waking up), or the app sat in the background for a while. Say so, and reload as soon as the
+ * server answers.
+ */
+let waitingForServer = false;
+async function refreshWhenServerIsUp() {
+  if (waitingForServer || pageAgeMs() < STALE_AFTER_MS) return;
+  waitingForServer = true;
+  const banner = document.getElementById('stale-banner');
+  if (banner) banner.hidden = false;
+  const giveUpAt = Date.now() + HEALTH_POLL_LIMIT_MS;
+  while (Date.now() < giveUpAt) {
+    try {
+      const res = await fetch('/api/health', { cache: 'no-store' });
+      if (res.ok) {
+        window.location.reload();
+        return;
+      }
+    } catch {
+      // still offline or waking up
+    }
+    await new Promise((resolve) => setTimeout(resolve, HEALTH_POLL_MS));
+  }
+  waitingForServer = false;
+}
+
+document.addEventListener('DOMContentLoaded', refreshWhenServerIsUp);
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') refreshWhenServerIsUp();
+});
+
+// The offline copy of the dashboard holds package data: drop it when signing out
+document.addEventListener('submit', async (event) => {
+  const form = event.target;
+  if (!(form instanceof HTMLFormElement) || form.id !== 'logout-form') return;
+  event.preventDefault();
+  try {
+    if ('caches' in window) await caches.delete('pages');
+  } catch {
+    // best effort
+  }
+  form.submit();
+});

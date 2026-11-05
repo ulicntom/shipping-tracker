@@ -150,6 +150,21 @@ interface StaticFile {
 
 const STATIC_FILES: Record<string, StaticFile> = {
   '/app.js': { file: 'app.js', contentType: 'text/javascript; charset=utf-8', cacheControl: 'no-cache', isPublic: false },
+  // The browser fetches the manifest, service worker and icons without the session cookie
+  '/sw.js': { file: 'sw.js', contentType: 'text/javascript; charset=utf-8', cacheControl: 'no-cache', isPublic: true },
+  '/manifest.webmanifest': {
+    file: 'manifest.webmanifest',
+    contentType: 'application/manifest+json',
+    cacheControl: 'public, max-age=3600',
+    isPublic: true,
+  },
+  ...Object.fromEntries(
+    ['icon-192.png', 'icon-512.png', 'maskable-512.png'].map((name) => [
+      `/icons/${name}`,
+      { file: `icons/${name}`, contentType: 'image/png', cacheControl: 'public, max-age=86400', isPublic: true },
+    ])
+  ),
+  '/icons/icon.svg': { file: 'icons/icon.svg', contentType: 'image/svg+xml', cacheControl: 'public, max-age=86400', isPublic: true },
 };
 
 const PUBLIC_DIR = new URL('../public/', import.meta.url);

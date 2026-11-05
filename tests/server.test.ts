@@ -393,3 +393,44 @@ test('GET /api/sync is not a sync trigger', async () => {
   const res = await fetch(`${baseUrl}/api/sync`);
   assert.strictEqual(res.status, 404);
 });
+
+test('the manifest, service worker and icons are served without signing in', async () => {
+  process.env.DASHBOARD_PASSWORD = 'hunter2';
+  try {
+    const manifestRes = await fetch(`${baseUrl}/manifest.webmanifest`);
+    assert.strictEqual(manifestRes.status, 200);
+    assert.strictEqual(manifestRes.headers.get('content-type'), 'application/manifest+json');
+    const manifest = await manifestRes.json();
+    assert.strictEqual(manifest.display, 'standalone');
+    assert.strictEqual(manifest.start_url, '/');
+    // Chrome needs a 192 and a 512 icon to offer installation
+    const sizes = manifest.icons.map((i: { sizes: string }) => i.sizes);
+    assert.ok(sizes.includes('192x192') && sizes.includes('512x512'));
+    for (const icon of manifest.icons as Array<{ src: string; type: string }>) {
+      const res = await fetch(`${baseUrl}${icon.src}`);
+      assert.strictEqual(res.status, 200, icon.src);
+      assert.strictEqual(res.headers.get('content-type'), icon.type, icon.src);
+    }
+
+    const sw = await fetch(`${baseUrl}/sw.js`);
+    assert.strictEqual(sw.status, 200);
+    assert.strictEqual(sw.headers.get('cache-control'), 'no-cache');
+    const swText = await sw.text();
+    assert.doesNotThrow(() => new vm.Script(swText));
+
+    // The dashboard script stays behind the login
+    assert.strictEqual((await fetch(`${baseUrl}/app.js`, { redirect: 'manual' })).status, 302);
+    // Only listed files are served; anything else under /icons is an ordinary (gated) route
+    assert.strictEqual((await fetch(`${baseUrl}/icons/%2e%2e/src/server.ts`, { redirect: 'manual' })).status, 302);
+  } finally {
+    delete process.env.DASHBOARD_PASSWORD;
+  }
+});
+
+test('the dashboard links the manifest and stamps when it was rendered', async () => {
+  const html = await (await fetch(`${baseUrl}/`)).text();
+  assert.ok(html.includes('<link rel="manifest" href="/manifest.webmanifest">'));
+  const stamp = html.match(/data-rendered-at="([^"]+)"/)?.[1] ?? '';
+  assert.ok(Math.abs(Date.parse(stamp) - Date.now()) < 60_000, stamp);
+  assert.ok(html.includes('id="stale-banner"'));
+});

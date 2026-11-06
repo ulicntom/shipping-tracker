@@ -133,7 +133,7 @@ async function main() {
   if (emails.length === 0 && !isLive) {
     if (!tokens) {
       console.log('\x1b[33m[NOTE] No saved OAuth tokens found in tracker.sqlite.\x1b[0m');
-      console.log('To connect your live Gmail inbox, run: \x1b[36mnpm run auth\x1b[0m\n');
+      console.log('To connect your live Gmail inbox, use Connect Gmail on the dashboard (\x1b[36mnpm start\x1b[0m).\n');
       console.log('\x1b[32mRunning extraction on 1-month historical test email suite (30-day window):\x1b[0m\n');
     }
     emails = generateMonthMockEmails();

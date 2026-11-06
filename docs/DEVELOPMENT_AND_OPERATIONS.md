@@ -18,13 +18,13 @@ Copy `.env.example` to `.env`.
 | `GEMINI_API_KEY` | yes | Gemini extraction (the only extractor); without it, emails wait unprocessed |
 | `GEMINI_MODEL` | optional | default `gemini-3.5-flash` |
 | `TRACKER_DB_PATH` | optional | default `./tracker.sqlite` |
-| `PORT` / `AUTH_PORT` | optional | dashboard port / `npm run auth` callback port (both default 3000) |
+| `PORT` | optional | dashboard port (default 3000) |
 
 ## Workflows
 
 - **Tests**: `npm test`. All tests use in-memory SQLite and mocked `fetch`; none reach Gmail, Gemini or 17TRACK.
 - **Types**: `npm run typecheck`.
-- **Local run**: `npm run auth` once, then `npm start` and open http://localhost:3000.
+- **Local run**: `npm start`, open http://localhost:3000 and click **Connect Gmail** once. The Google OAuth client must allow `http://localhost:3000/oauth2callback` as a redirect URI.
 - **One-shot sync**: `npm run sync`.
 - **See what extraction would produce**: `npm run extract:month` (Gemini over the last 30 days of unprocessed Gmail, no package writes).
 - **Fix a wrong "delivered"**: the dashboard's ↩ Revert button, or `npm run revert <id> [shipped|out_for_delivery|ordered]`.
@@ -58,5 +58,5 @@ The dashboard is a PWA: open the deployed URL in Chrome on the phone, sign in, t
 - **Dashboard buttons do nothing**: `public/app.js` failed to parse or load. `npm test` checks it with `node:vm`.
 - **The installed app shows old data**: the banner means the server didn't answer. If it never clears, check `/api/health` in a browser. For a stuck service worker, use Chrome › Site settings › *Clear & reset*.
 - **Gemini 429/503 or timeouts**: nothing to do. Emails in failed batches stay unprocessed and are retried on every sync until Gemini is back. Only an email that Gemini answers *around* (it is left out of a successful response) is given up on, after 3 syncs.
-- **Gmail token expired or revoked**: run `npm run auth` locally (or use Connect Gmail on the dashboard), then update `GMAIL_REFRESH_TOKEN` on the host from `npm run print-token`.
+- **Gmail token expired or revoked**: use **Connect Gmail** on the dashboard (locally or on the host), then update `GMAIL_REFRESH_TOKEN` on the host from `npm run print-token`.
 - **17TRACK statuses stop updating**: the buyer API is unofficial; see `docs/17TRACK_INTEGRATION.md`.

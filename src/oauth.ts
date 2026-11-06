@@ -1,6 +1,6 @@
 import { getTokens, saveTokens } from './db.ts';
 
-/** Google OAuth2 (read-only Gmail) shared by the web dashboard and `npm run auth`. */
+/** Google OAuth2 (read-only Gmail) for the dashboard's Connect Gmail login. */
 
 const GMAIL_SCOPE = 'https://www.googleapis.com/auth/gmail.readonly';
 
@@ -10,7 +10,7 @@ export function getOAuthClient(): { clientId: string; clientSecret: string } | n
   return clientId && clientSecret ? { clientId, clientSecret } : null;
 }
 
-export function buildAuthUrl(clientId: string, redirectUri: string, state?: string): string {
+export function buildAuthUrl(clientId: string, redirectUri: string, state: string): string {
   const url = new URL('https://accounts.google.com/o/oauth2/v2/auth');
   url.searchParams.set('client_id', clientId);
   url.searchParams.set('redirect_uri', redirectUri);
@@ -18,7 +18,7 @@ export function buildAuthUrl(clientId: string, redirectUri: string, state?: stri
   url.searchParams.set('scope', GMAIL_SCOPE);
   url.searchParams.set('access_type', 'offline');
   url.searchParams.set('prompt', 'consent');
-  if (state) url.searchParams.set('state', state);
+  url.searchParams.set('state', state);
   return url.toString();
 }
 
@@ -31,14 +31,14 @@ function storedRefreshToken(): string | undefined {
 }
 
 /**
- * Exchanges an authorization code for tokens and stores them encrypted in SQLite.
- * Returns the refresh token Google issued, if any; without one the previously stored token is kept.
+ * Exchanges an authorization code for tokens and stores them encrypted in SQLite. When Google
+ * issues no refresh token, the previously stored one is kept.
  */
 export async function exchangeCodeForTokens(
   code: string,
   redirectUri: string,
   client: { clientId: string; clientSecret: string }
-): Promise<{ refreshToken: string | null }> {
+): Promise<void> {
   const res = await fetch('https://oauth2.googleapis.com/token', {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -61,5 +61,4 @@ export async function exchangeCodeForTokens(
     refreshToken: data.refresh_token || storedRefreshToken() || process.env.GMAIL_REFRESH_TOKEN || '',
     expiresAtMs: Date.now() + (data.expires_in || 3600) * 1000,
   });
-  return { refreshToken: data.refresh_token ?? null };
 }

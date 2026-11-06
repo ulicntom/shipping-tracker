@@ -1,7 +1,7 @@
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { chmodSync, existsSync } from 'node:fs';
 import { encryptPayload, decryptPayload } from './crypto.ts';
-import type { OAuthTokens, PackageRecord, ExtractedShipment, PackageStatus, CarrierWebhookUpdate } from './types.ts';
+import type { OAuthTokens, PackageRecord, ExtractedShipment, PackageStatus, CarrierWebhookUpdate, PackageEmail, ParsedEmail } from './types.ts';
 import { STATUS_RANKS } from './types.ts';
 import {
   isCourierName,
@@ -86,6 +86,16 @@ export function initDb(dbPath: string = process.env.TRACKER_DB_PATH || 'tracker.
 
     CREATE INDEX IF NOT EXISTS idx_packages_thread
       ON packages(thread_id);
+
+    CREATE TABLE IF NOT EXISTS package_emails (
+      package_id INTEGER NOT NULL,
+      gmail_message_id TEXT NOT NULL,
+      thread_id TEXT NOT NULL,
+      subject TEXT NOT NULL,
+      sender TEXT NOT NULL,
+      received_at_iso TEXT NOT NULL,
+      PRIMARY KEY (package_id, gmail_message_id)
+    );
   `);
 
   return currentDb;
@@ -128,6 +138,35 @@ export function recordExtractionAttempt(id: string): number {
     RETURNING attempts
   `).get(id) as { attempts: number };
   return row.attempts;
+}
+
+/** Remembers that this email fed this package, so the dashboard can link back to it. */
+export function recordPackageEmail(packageId: number, email: ParsedEmail): void {
+  getDb().prepare(`
+    INSERT OR IGNORE INTO package_emails (package_id, gmail_message_id, thread_id, subject, sender, received_at_iso)
+    VALUES (?, ?, ?, ?, ?, ?)
+  `).run(packageId, email.gmailMessageId, email.threadId, email.subject, email.sender, email.receivedAtIso);
+}
+
+/** Every package's emails, newest first. */
+export function getPackageEmails(): Map<number, PackageEmail[]> {
+  const rows = getDb()
+    .prepare('SELECT * FROM package_emails ORDER BY received_at_iso DESC')
+    .all() as unknown as Array<{
+      package_id: number;
+      gmail_message_id: string;
+      thread_id: string;
+      subject: string;
+      sender: string;
+      received_at_iso: string;
+    }>;
+  const byPackage = new Map<number, PackageEmail[]>();
+  for (const r of rows) {
+    const list = byPackage.get(r.package_id) ?? [];
+    list.push({ gmailMessageId: r.gmail_message_id, threadId: r.thread_id, subject: r.subject, sender: r.sender, receivedAtIso: r.received_at_iso });
+    byPackage.set(r.package_id, list);
+  }
+  return byPackage;
 }
 
 export function getTokens(): OAuthTokens | null {
@@ -498,7 +537,10 @@ function mergeRows(target: PackageRow, dups: PackageRow[], preferredPrimary?: st
   const pick = <K extends keyof PackageRow>(key: K): PackageRow[K] | null =>
     owner[key] ?? rows.map((r) => r[key]).find((v) => v !== null && v !== undefined && v !== '') ?? null;
 
-  for (const dup of dups) deletePackage(dup.id);
+  for (const dup of dups) {
+    moveEmails(dup.id, target.id);
+    deletePackage(dup.id);
+  }
   const merged: PackageFields = {
     tracking_number: primary,
     alt_tracking_numbers: formatAltTracking(codes.filter((c) => c !== primary)),
@@ -719,7 +761,13 @@ export function setPackageOrderId(id: number, orderId: string): PackageRecord | 
 }
 
 export function deletePackage(id: number): boolean {
+  getDb().prepare('DELETE FROM package_emails WHERE package_id = ?').run(id);
   return getDb().prepare('DELETE FROM packages WHERE id = ?').run(id).changes > 0;
+}
+
+/** Hands a package's email records to another package (the one it was merged into). */
+function moveEmails(fromId: number, toId: number): void {
+  getDb().prepare('UPDATE OR IGNORE package_emails SET package_id = ? WHERE package_id = ?').run(toId, fromId);
 }
 
 // ---------------------------------------------------------------------------

@@ -1,6 +1,6 @@
 import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert';
-import { initDb, closeDb, getAllPackages, isEmailProcessed, insertFromCarrier } from '../src/db.ts';
+import { initDb, closeDb, getAllPackages, getPackageEmails, isEmailProcessed, insertFromCarrier, reconcilePackage, recordPackageEmail, setPackageOrderId } from '../src/db.ts';
 import { consolidateShipments, ingestEmails, selectShipments } from '../src/pipeline.ts';
 import { emailText } from '../src/gmail.ts';
 import type { ExtractedShipment, ParsedEmail } from '../src/types.ts';
@@ -132,6 +132,46 @@ test('ingesting the email merges a code restored from 17TRACK without an order (
   assert.strictEqual(all[0].trackingNumber, 'DR4631417236E', 'the code the email names stays the main one');
   assert.deepStrictEqual(all[0].altTrackingNumbers, ['AP00100104267837']);
   assert.strictEqual(all[0].orderId, '3077428918307671');
+});
+
+test('ingestEmails records which emails fed each package', async () => {
+  process.env.GEMINI_API_KEY = 'test-key';
+  const twoOrders: ParsedEmail = { ...upsEmail, gmailMessageId: 'msg-two', threadId: 'th-two', subject: 'Two parcels shipped' };
+  mockGemini([
+    {
+      gmailMessageId: 'msg-two',
+      isShipping: true,
+      shipments: [
+        { orderId: 'A-100200', trackingNumber: '1Z12345E0205271688', merchant: 'eBay', status: 'shipped' },
+        { orderId: 'B-300400', trackingNumber: '1Z12345E0205279999', merchant: 'eBay', status: 'shipped' },
+      ],
+    },
+  ]);
+
+  await ingestEmails([twoOrders]);
+
+  const all = getAllPackages();
+  assert.strictEqual(all.length, 2);
+  const emails = getPackageEmails();
+  for (const pkg of all) {
+    assert.deepStrictEqual(emails.get(pkg.id!), [
+      { gmailMessageId: 'msg-two', threadId: 'th-two', subject: 'Two parcels shipped', sender: upsEmail.sender, receivedAtIso: upsEmail.receivedAtIso },
+    ]);
+  }
+});
+
+test('merged rows hand their emails to the surviving package', () => {
+  const shipment = (orderId: string | null, trackingNumber: string) =>
+    ({ isShipping: true, status: 'shipped' as const, merchant: 'eBay', orderId, trackingNumber });
+  const a = reconcilePackage({ threadId: 'th-a', shipment: shipment('A-100200', '1Z12345E0205271688'), receivedAtIso: '2026-11-01T10:00:00.000Z' });
+  const b = reconcilePackage({ threadId: 'th-b', shipment: shipment(null, '1Z12345E0205279999'), receivedAtIso: '2026-11-02T10:00:00.000Z' });
+  recordPackageEmail(a.id!, { ...upsEmail, gmailMessageId: 'msg-a', threadId: 'th-a' });
+  recordPackageEmail(b.id!, { ...upsEmail, gmailMessageId: 'msg-b', threadId: 'th-b' });
+
+  const merged = setPackageOrderId(b.id!, 'A-100200')!;
+
+  assert.strictEqual(getAllPackages().length, 1);
+  assert.deepStrictEqual(getPackageEmails().get(merged.id!)?.map((e) => e.gmailMessageId).sort(), ['msg-a', 'msg-b']);
 });
 
 test('a Gemini timeout is retried', async () => {

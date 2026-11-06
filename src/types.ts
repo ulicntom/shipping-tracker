@@ -25,6 +25,15 @@ export interface ParsedEmail {
   cleanBody: string;
 }
 
+/** An email that fed a package (shown on the dashboard with a Gmail link). */
+export interface PackageEmail {
+  gmailMessageId: string;
+  threadId: string;
+  subject: string;
+  sender: string;
+  receivedAtIso: string;
+}
+
 export interface OAuthTokens {
   accessToken: string;
   refreshToken: string;

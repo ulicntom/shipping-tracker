@@ -1,4 +1,4 @@
-import { markEmailProcessed, reconcilePackage, recordExtractionAttempt } from './db.ts';
+import { markEmailProcessed, reconcilePackage, recordExtractionAttempt, recordPackageEmail } from './db.ts';
 import { fetchNewShippingEmails, LINK_DATA_MARKER } from './gmail.ts';
 import { getOAuthClient, getValidAccessToken } from './oauth.ts';
 import { extractBatchWithGemini } from './extractor.ts';
@@ -125,11 +125,12 @@ export async function ingestEmails(emails: ParsedEmail[]): Promise<number> {
         continue;
       }
       for (const shipment of shipments) {
-        reconcilePackage({
+        const pkg = reconcilePackage({
           threadId: email.threadId,
           shipment,
           receivedAtIso: email.receivedAtIso,
         });
+        if (pkg.id) recordPackageEmail(pkg.id, email);
         reconciled++;
       }
       markEmailProcessed(email.gmailMessageId, email.receivedAtIso, shipments.length > 0);

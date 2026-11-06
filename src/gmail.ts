@@ -23,7 +23,6 @@ export async function getValidAccessToken(
     throw new Error('No OAuth tokens found in database. Initial authorization required.');
   }
 
-  // If active tokens exist and > 60s remain before expiration, return accessToken
   if (tokens && Date.now() < tokens.expiresAtMs - 60000) {
     return tokens.accessToken;
   }
@@ -32,7 +31,6 @@ export async function getValidAccessToken(
     throw new Error('No refresh token available to refresh Google OAuth access token.');
   }
 
-  // Otherwise POST to https://oauth2.googleapis.com/token
   const response = await fetch('https://oauth2.googleapis.com/token', {
     method: 'POST',
     headers: {
@@ -284,7 +282,6 @@ export async function fetchUnreadShippingEmails(accessToken: string, afterEpochS
   const listData = (await listResponse.json()) as GmailListResponse;
   const messages = listData.messages || [];
 
-  // Filter returned message IDs against isEmailProcessed(id) before making detail requests
   const unprocessed = messages.filter((msg) => !isEmailProcessed(msg.id));
   const parsedEmails: ParsedEmail[] = [];
 
@@ -305,7 +302,6 @@ export async function fetchUnreadShippingEmails(accessToken: string, afterEpochS
 
     const msg = (await detailResponse.json()) as GmailMessageResponse;
 
-    // Extract Subject and From headers (case-insensitive match on header.name)
     const headers = msg.payload?.headers || [];
     const getHeader = (name: string): string =>
       headers.find((h) => h.name.toLowerCase() === name.toLowerCase())?.value || '';
@@ -313,14 +309,12 @@ export async function fetchUnreadShippingEmails(accessToken: string, afterEpochS
     const subject = getHeader('Subject');
     const sender = getHeader('From');
 
-    // Convert internalDate using new Date(Number(msg.internalDate)).toISOString()
     const receivedAtIso = new Date(Number(msg.internalDate)).toISOString();
 
-    // Traverse payload and payload.parts recursively
     const { plain, html } = extractMimeBodies(msg.payload);
     const plainText = plain.join('\n').trim();
 
-    // If text/plain is at least 100 characters long, use it; otherwise use cleaned text/html
+    // A real plain-text part is used as is; a stub (under 100 chars) means the HTML is the email
     let cleanBody = '';
     const htmlText = html.join('\n');
     if (plainText.length >= 100) {

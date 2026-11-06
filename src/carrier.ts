@@ -320,12 +320,6 @@ function trackNo(item: TrackItem): string {
 }
 
 /**
- * Whether 17TRACK has a usable result for an item, mirroring the buyer web app:
- * - invalid: FTrackStateType 0 (17TRACK can't track the number);
- * - searching: tracked but no FPackageState yet (just added, still querying the carrier);
- * - tracked: everything else.
- */
-/**
  * How long a code may sit as invalid before we believe it: 17TRACK can list a brand-new number as
  * "not found" until the carrier's first scan. Generous enough that the unknown timezone of
  * FCreateTime doesn't matter.
@@ -340,6 +334,12 @@ function isConfirmedInvalid(item: TrackItem, now = Date.now()): boolean {
   return Number.isNaN(added) || now - added >= INVALID_GRACE_MS;
 }
 
+/**
+ * Whether 17TRACK has a usable result for an item, mirroring the buyer web app:
+ * - invalid: FTrackStateType 0 (17TRACK can't track the number);
+ * - searching: tracked but no FPackageState yet (just added, still querying the carrier);
+ * - tracked: everything else.
+ */
 export function trackState(item: TrackItem): 'invalid' | 'searching' | 'tracked' {
   if (item.FTrackStateType === 0) return 'invalid';
   if (item.FPackageState === undefined || item.FPackageState === null) return 'searching';

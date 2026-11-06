@@ -67,42 +67,17 @@ export async function getValidAccessToken(
   return newTokens.accessToken;
 }
 
-/**
- * Recursively traverses a Gmail message payload to collect text/plain and text/html bodies.
- */
+const BODY_KINDS: Record<string, 'plain' | 'html'> = { 'text/plain': 'plain', 'text/html': 'html' };
+
+/** Decoded text/plain and text/html bodies of a Gmail payload, at any nesting depth. */
 export function extractMimeBodies(part?: GmailMessagePart): { plain: string[]; html: string[] } {
-  const result: { plain: string[]; html: string[] } = { plain: [], html: [] };
-
-  if (!part) {
-    return result;
-  }
-
-  function traverse(current: GmailMessagePart) {
-    const mimeType = current.mimeType?.toLowerCase();
-    if (mimeType === 'text/plain' && current.body?.data) {
-      try {
-        const decoded = Buffer.from(current.body.data, 'base64url').toString('utf-8');
-        result.plain.push(decoded);
-      } catch {
-        // Skip un-decodable body part
-      }
-    } else if (mimeType === 'text/html' && current.body?.data) {
-      try {
-        const decoded = Buffer.from(current.body.data, 'base64url').toString('utf-8');
-        result.html.push(decoded);
-      } catch {
-        // Skip un-decodable body part
-      }
-    }
-
-    if (Array.isArray(current.parts)) {
-      for (const subPart of current.parts) {
-        traverse(subPart);
-      }
-    }
-  }
-
-  traverse(part);
+  const result = { plain: [] as string[], html: [] as string[] };
+  const visit = (p: GmailMessagePart) => {
+    const kind = BODY_KINDS[p.mimeType?.toLowerCase() ?? ''];
+    if (kind && p.body?.data) result[kind].push(Buffer.from(p.body.data, 'base64url').toString('utf-8'));
+    p.parts?.forEach(visit);
+  };
+  if (part) visit(part);
   return result;
 }
 
@@ -112,7 +87,8 @@ export interface UrlIdentifierPair {
 }
 
 /**
- * Extracts order IDs and tracking numbers embedded inside HTML attributes/links (e.g. AliExpress, Arvato/Uniqlo).
+ * Order IDs and tracking numbers found in link URLs (e.g. AliExpress, Arvato/Uniqlo), plus how
+ * they pair up link by link.
  */
 export function extractUrlIdentifiers(html: string): {
   orderIds: string[];
@@ -123,57 +99,34 @@ export function extractUrlIdentifiers(html: string): {
   const trackingNumbers = new Set<string>();
   const pairs: UrlIdentifierPair[] = [];
 
-  if (!html) return { orderIds: [], trackingNumbers: [], pairs: [] };
-
-  // 1. Direct paired query parameter matching in URLs (e.g. tradeOrderId=...&trackingNumber=...)
-  const linkMatches = html.matchAll(/href="([^"]+)"/gi);
-  for (const m of linkMatches) {
-    const url = m[1];
-    const oMatch = url.match(/(?:tradeOrderId|o_ids|order_id|orderId|order_number)=([a-zA-Z0-9_-]{5,35})/i);
-    const tMatch = url.match(/(?:trackingNumber|parcelNumbers|piececode|tracking_number|trackingNo|trackNumber)=([a-zA-Z0-9]{6,35})/i);
-
-    if (oMatch || tMatch) {
-      const oId = oMatch && isValidOrderId(oMatch[1]) ? oMatch[1] : undefined;
-      const tNum = tMatch && isValidTrackingNumber(tMatch[1]) && tMatch[1] !== oId ? tMatch[1] : undefined;
-      if (oId) orderIds.add(oId);
-      if (tNum) trackingNumbers.add(tNum);
-      if (oId || tNum) {
-        // Only add if not already in pairs
-        const exists = pairs.some((p) => p.orderId === oId && p.trackingNumber === tNum);
-        if (!exists) {
-          pairs.push({ orderId: oId, trackingNumber: tNum });
-        }
-      }
-    }
-  }
-
-  // 2. Base64 tracking redirects (e.g. Arvato / Uniqlo tracking services)
-  const base64Matches = html.matchAll(/email-link-tracking\/([a-zA-Z0-9+/=]{20,})/gi);
-  for (const m of base64Matches) {
-    try {
-      const decoded = Buffer.from(m[1], 'base64').toString('utf-8');
-      const subOId = decoded.match(/(?:orderid|order_id)=([a-zA-Z0-9_-]{5,35})/i);
-      const subTrack = decoded.match(/(?:tracking|parcelNumbers|piececode)=([a-zA-Z0-9]{6,35})/i);
-      const oId = subOId && subOId[1] && isValidOrderId(subOId[1]) ? subOId[1] : undefined;
-      const tNum = subTrack && subTrack[1] && isValidTrackingNumber(subTrack[1]) && subTrack[1] !== oId ? subTrack[1] : undefined;
-      if (oId) orderIds.add(oId);
-      if (tNum) trackingNumbers.add(tNum);
-      if (oId || tNum) {
-        const exists = pairs.some((p) => p.orderId === oId && p.trackingNumber === tNum);
-        if (!exists) {
-          pairs.push({ orderId: oId, trackingNumber: tNum });
-        }
-      }
-    } catch {
-      // Ignore invalid base64 payloads
-    }
-  }
-
-  return {
-    orderIds: Array.from(orderIds),
-    trackingNumbers: Array.from(trackingNumbers),
-    pairs,
+  /** One link's IDs; a "tracking number" equal to the order ID is the order ID. */
+  const record = (rawOrderId?: string, rawTracking?: string) => {
+    const orderId = isValidOrderId(rawOrderId) ? rawOrderId : undefined;
+    const trackingNumber = isValidTrackingNumber(rawTracking) && rawTracking !== orderId ? rawTracking : undefined;
+    if (!orderId && !trackingNumber) return;
+    if (orderId) orderIds.add(orderId);
+    if (trackingNumber) trackingNumbers.add(trackingNumber);
+    if (!pairs.some((p) => p.orderId === orderId && p.trackingNumber === trackingNumber)) pairs.push({ orderId, trackingNumber });
   };
+
+  // Query parameters in links (e.g. tradeOrderId=...&trackingNumber=...)
+  for (const [, url] of html.matchAll(/href="([^"]+)"/gi)) {
+    record(
+      url.match(/(?:tradeOrderId|o_ids|order_id|orderId|order_number)=([a-zA-Z0-9_-]{5,35})/i)?.[1],
+      url.match(/(?:trackingNumber|parcelNumbers|piececode|tracking_number|trackingNo|trackNumber)=([a-zA-Z0-9]{6,35})/i)?.[1]
+    );
+  }
+
+  // Base64-encoded tracking redirects (e.g. Arvato / Uniqlo)
+  for (const [, encoded] of html.matchAll(/email-link-tracking\/([a-zA-Z0-9+/=]{20,})/gi)) {
+    const decoded = Buffer.from(encoded, 'base64').toString('utf-8');
+    record(
+      decoded.match(/(?:orderid|order_id)=([a-zA-Z0-9_-]{5,35})/i)?.[1],
+      decoded.match(/(?:tracking|parcelNumbers|piececode)=([a-zA-Z0-9]{6,35})/i)?.[1]
+    );
+  }
+
+  return { orderIds: [...orderIds], trackingNumbers: [...trackingNumbers], pairs };
 }
 
 /** Max characters of email text sent to the extractor (the link-data block is added on top). */

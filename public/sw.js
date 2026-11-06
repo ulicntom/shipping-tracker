@@ -6,11 +6,11 @@
 // API calls are never cached: every action needs the live server.
 'use strict';
 
-const VERSION = 'v2';
+const VERSION = 'v3';
 const STATIC_CACHE = `static-${VERSION}`;
 const PAGE_CACHE = 'pages'; // not versioned, so an app update keeps the offline copy
 const DASHBOARD_TIMEOUT_MS = 4000;
-const STATIC_PATHS = ['/app.js', '/manifest.webmanifest', '/icons/icon-192.png', '/icons/icon-512.png', '/icons/maskable-512.png', '/icons/icon.svg'];
+const STATIC_PATHS = ['/app.js', '/style.css', '/manifest.webmanifest', '/icons/icon-192.png', '/icons/icon-512.png', '/icons/maskable-512.png', '/icons/icon.svg'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(

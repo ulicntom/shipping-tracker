@@ -47,7 +47,7 @@ The dashboard is a PWA: open the deployed URL in Chrome on the phone, sign in, t
 
 - **HTTPS is required** for installation and the service worker (Render provides it; `localhost` also works for testing).
 - **Offline / cold start**: `public/sw.js` keeps the last dashboard. If the server doesn't answer within 4 s (offline, or a sleeping Render instance), that copy is shown with a banner, and the page reloads itself once `/api/health` answers. Actions still need the server.
-- **Updating the app**: deploys reach the phone on its own. `sw.js` and `app.js` are revalidated on every load. Bump `VERSION` in `sw.js` when you change the precached file list.
+- **Updating the app**: deploys reach the phone on its own. `sw.js`, `app.js` and `style.css` are revalidated on every load. Bump `VERSION` in `sw.js` when you change the precached file list.
 - **Signing out** clears the cached dashboard from the device.
 
 `scripts/shipping-tracker.service` is a systemd unit for running on your own machine or a VPS instead.

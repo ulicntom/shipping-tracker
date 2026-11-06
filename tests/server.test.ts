@@ -407,6 +407,10 @@ test('the manifest, service worker and icons are served without signing in', asy
       assert.strictEqual(res.headers.get('content-type'), icon.type, icon.src);
     }
 
+    const css = await fetch(`${baseUrl}/style.css`);
+    assert.strictEqual(css.status, 200, 'the sign-in page needs its stylesheet');
+    assert.match(css.headers.get('content-type') ?? '', /^text\/css/);
+
     const sw = await fetch(`${baseUrl}/sw.js`);
     assert.strictEqual(sw.status, 200);
     assert.strictEqual(sw.headers.get('cache-control'), 'no-cache');

@@ -150,7 +150,9 @@ interface StaticFile {
 
 const STATIC_FILES: Record<string, StaticFile> = {
   '/app.js': { file: 'app.js', contentType: 'text/javascript; charset=utf-8', cacheControl: 'no-cache', isPublic: false },
-  // The browser fetches the manifest, service worker and icons without the session cookie
+  // The browser fetches the manifest, service worker and icons without the session cookie; the
+  // sign-in page needs the stylesheet before there is one
+  '/style.css': { file: 'style.css', contentType: 'text/css; charset=utf-8', cacheControl: 'no-cache', isPublic: true },
   '/sw.js': { file: 'sw.js', contentType: 'text/javascript; charset=utf-8', cacheControl: 'no-cache', isPublic: true },
   '/manifest.webmanifest': {
     file: 'manifest.webmanifest',

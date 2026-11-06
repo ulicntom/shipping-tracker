@@ -1,34 +1,9 @@
 import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from 'node:crypto';
 
-let customKey: Buffer | null = null;
-
+/** TOKEN_ENCRYPTION_KEY as 64 hex chars, or any other string through scrypt; a fixed dev key when unset. */
 function getEncryptionKey(): Buffer {
-  if (customKey) {
-    return customKey;
-  }
-  const envKey = process.env.TOKEN_ENCRYPTION_KEY;
-  if (envKey) {
-    if (envKey.length === 64) {
-      return Buffer.from(envKey, 'hex');
-    }
-    return scryptSync(envKey, 'shipping-tracker-salt', 32);
-  }
-  // Deterministic local fallback if no key is provided in environment
-  return scryptSync('shipping-tracker-dev-key', 'shipping-tracker-salt', 32);
-}
-
-export function setEncryptionKey(key?: string | Buffer | null): void {
-  if (!key) {
-    customKey = null;
-    return;
-  }
-  if (Buffer.isBuffer(key)) {
-    customKey = key;
-  } else if (key.length === 64) {
-    customKey = Buffer.from(key, 'hex');
-  } else {
-    customKey = scryptSync(key, 'shipping-tracker-salt', 32);
-  }
+  const key = process.env.TOKEN_ENCRYPTION_KEY || 'shipping-tracker-dev-key';
+  return key.length === 64 ? Buffer.from(key, 'hex') : scryptSync(key, 'shipping-tracker-salt', 32);
 }
 
 /**

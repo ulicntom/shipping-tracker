@@ -9,16 +9,20 @@ import {
   isEmailProcessed,
   markEmailProcessed,
 } from '../src/db.ts';
-import { setEncryptionKey } from '../src/crypto.ts';
+const originalKey = process.env.TOKEN_ENCRYPTION_KEY;
+function restoreKey(): void {
+  if (originalKey === undefined) delete process.env.TOKEN_ENCRYPTION_KEY;
+  else process.env.TOKEN_ENCRYPTION_KEY = originalKey;
+}
 
 beforeEach(() => {
-  setEncryptionKey('0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef');
+  process.env.TOKEN_ENCRYPTION_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
   initDb(':memory:');
 });
 
 afterEach(() => {
   closeDb();
-  setEncryptionKey(null);
+  restoreKey();
 });
 
 test('db initializes all three required tables', () => {

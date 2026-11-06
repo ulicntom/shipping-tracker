@@ -1,14 +1,18 @@
 import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert';
-import { encryptPayload, decryptPayload, setEncryptionKey } from '../src/crypto.ts';
+import { encryptPayload, decryptPayload } from '../src/crypto.ts';
+
+const originalKey = process.env.TOKEN_ENCRYPTION_KEY;
+function restoreKey(): void {
+  if (originalKey === undefined) delete process.env.TOKEN_ENCRYPTION_KEY;
+  else process.env.TOKEN_ENCRYPTION_KEY = originalKey;
+}
 
 beforeEach(() => {
-  setEncryptionKey('0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef');
+  process.env.TOKEN_ENCRYPTION_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 });
 
-afterEach(() => {
-  setEncryptionKey(null);
-});
+afterEach(restoreKey);
 
 test('encryptPayload produces compact 3-part format and does not leak plaintext', () => {
   const data = { secret: 'top-secret-tokens-12345' };
@@ -41,7 +45,7 @@ test('decryptPayload throws on tampered ciphertext or wrong key', () => {
   });
 
   // Try with different key
-  setEncryptionKey('fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210');
+  process.env.TOKEN_ENCRYPTION_KEY = 'fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210';
   assert.throws(() => {
     decryptPayload(encrypted);
   });

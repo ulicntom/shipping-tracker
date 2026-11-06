@@ -8,7 +8,6 @@ import {
   markEmailProcessed,
   isEmailProcessed,
 } from '../src/db.ts';
-import { setEncryptionKey } from '../src/crypto.ts';
 import {
   cleanHtml,
   MAX_EMAIL_TEXT_CHARS,
@@ -20,16 +19,21 @@ import {
 import type { GmailMessagePart, GmailMessageResponse } from '../src/types.ts';
 
 const originalFetch = globalThis.fetch;
+const originalKey = process.env.TOKEN_ENCRYPTION_KEY;
+function restoreKey(): void {
+  if (originalKey === undefined) delete process.env.TOKEN_ENCRYPTION_KEY;
+  else process.env.TOKEN_ENCRYPTION_KEY = originalKey;
+}
 
 beforeEach(() => {
-  setEncryptionKey('0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef');
+  process.env.TOKEN_ENCRYPTION_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
   initDb(':memory:');
 });
 
 afterEach(() => {
   globalThis.fetch = originalFetch;
   closeDb();
-  setEncryptionKey(null);
+  restoreKey();
 });
 
 test('cleanHtml strips script, style, head, svg blocks and decodes entities', () => {

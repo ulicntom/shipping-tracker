@@ -38,7 +38,6 @@ test('untracked orders are created as Misc and update description from email wit
   // 1. Initial order confirmation without tracking (e.g. Alza order)
   const initial = reconcilePackage({
     threadId: 'th-alza-1',
-    messageId: 'msg-alza-1',
     receivedAtIso: '2026-11-01T10:00:00.000Z',
     shipment: {
       isShipping: true,
@@ -57,7 +56,6 @@ test('untracked orders are created as Misc and update description from email wit
   // 2. Pickup email arrives: "Balík je připraven k vyzvednutí v AlzaBoxu (PIN: 8492)"
   const pickup = reconcilePackage({
     threadId: 'th-alza-2',
-    messageId: 'msg-alza-2',
     receivedAtIso: '2026-11-02T14:30:00.000Z',
     shipment: {
       isShipping: true,
@@ -89,7 +87,6 @@ test('untracked orders are created as Misc and update description from email wit
 test('server endpoints support tracking assignment and delete', async () => {
   const pkg = reconcilePackage({
     threadId: 'th-misc-test',
-    messageId: 'msg-misc-test',
     receivedAtIso: '2026-11-01T10:00:00.000Z',
     shipment: {
       isShipping: true,
@@ -126,7 +123,6 @@ test('dashboard renders Active, Misc / Manual, and Delivered sections cleanly', 
   // 1 Active tracked shipment
   reconcilePackage({
     threadId: 'th-act',
-    messageId: 'msg-act',
     receivedAtIso: '2026-11-01T10:00:00.000Z',
     shipment: {
       isShipping: true,
@@ -140,7 +136,6 @@ test('dashboard renders Active, Misc / Manual, and Delivered sections cleanly', 
   // 1 Misc order
   reconcilePackage({
     threadId: 'th-misc',
-    messageId: 'msg-misc',
     receivedAtIso: '2026-11-01T11:00:00.000Z',
     shipment: {
       isShipping: true,
@@ -167,7 +162,6 @@ test('dashboard renders Active, Misc / Manual, and Delivered sections cleanly', 
 test('"+ Track" keeps the replaced (invalid) code as an alternate', () => {
   const pkg = reconcilePackage({
     threadId: 'th-alza-box',
-    messageId: 'msg-alza-box',
     receivedAtIso: '2026-11-01T10:00:00.000Z',
     shipment: { isShipping: true, orderId: '1066044082', trackingNumber: 'ALZA12345678', merchant: 'Alza.cz', status: 'shipped' },
   });
@@ -189,7 +183,7 @@ test('"+ Track" keeps the replaced (invalid) code as an alternate', () => {
 
 test('server endpoints move a package to Manual and hide/unhide it', async () => {
   const pkg = reconcilePackage({
-    threadId: 'th-ui', messageId: 'msg-ui', receivedAtIso: '2026-11-01T10:00:00.000Z',
+    threadId: 'th-ui', receivedAtIso: '2026-11-01T10:00:00.000Z',
     shipment: { isShipping: true, trackingNumber: 'LR296447985NL', merchant: 'AliExpress', itemSummary: 'Charger', status: 'shipped' },
   });
   assert.strictEqual(pkg.isMisc, false);
@@ -228,11 +222,11 @@ test('server endpoints move a package to Manual and hide/unhide it', async () =>
 
 test('hidden packages leave the three tables and come back from the Hidden section', async () => {
   reconcilePackage({
-    threadId: 'th-shown', messageId: 'msg-shown', receivedAtIso: '2026-11-01T10:00:00.000Z',
+    threadId: 'th-shown', receivedAtIso: '2026-11-01T10:00:00.000Z',
     shipment: { isShipping: true, trackingNumber: 'YT2630200704530542', merchant: 'MCHOSE', itemSummary: 'Visible mouse', status: 'shipped' },
   });
   const buried = reconcilePackage({
-    threadId: 'th-hidden', messageId: 'msg-hidden', receivedAtIso: '2026-11-01T10:00:00.000Z',
+    threadId: 'th-hidden', receivedAtIso: '2026-11-01T10:00:00.000Z',
     shipment: { isShipping: true, trackingNumber: 'LR296447985NL', merchant: 'AliExpress', itemSummary: 'Buried charger', status: 'shipped' },
   });
 
@@ -253,7 +247,7 @@ test('hidden packages leave the three tables and come back from the Hidden secti
 
 test('a package moved to Manual keeps its tracking number, visibly, and can go back', async () => {
   const pkg = reconcilePackage({
-    threadId: 'th-keep', messageId: 'msg-keep', receivedAtIso: '2026-11-01T10:00:00.000Z',
+    threadId: 'th-keep', receivedAtIso: '2026-11-01T10:00:00.000Z',
     shipment: {
       isShipping: true, trackingNumber: 'DR4631417236E', altTrackingNumbers: ['AP00100104770983'],
       orderId: '3077428918307671', merchant: 'AliExpress', itemSummary: 'DualShock port', status: 'shipped',
@@ -284,7 +278,7 @@ test('a package moved to Manual keeps its tracking number, visibly, and can go b
 
   // A Manual order with no code keeps "+ Track"
   const bare = reconcilePackage({
-    threadId: 'th-bare', messageId: 'msg-bare', receivedAtIso: '2026-11-01T10:00:00.000Z',
+    threadId: 'th-bare', receivedAtIso: '2026-11-01T10:00:00.000Z',
     shipment: { isShipping: true, orderId: '1066044082', merchant: 'Alza.cz', itemSummary: 'Keyboard', status: 'ordered' },
   });
   assert.strictEqual(bare.isMisc, true);

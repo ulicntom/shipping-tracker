@@ -60,7 +60,6 @@ export function initDb(dbPath: string = process.env.TRACKER_DB_PATH || 'tracker.
     CREATE TABLE IF NOT EXISTS packages (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       thread_id TEXT NOT NULL DEFAULT '',
-      last_gmail_message_id TEXT NOT NULL DEFAULT '',
       order_id TEXT,
       tracking_number TEXT,
       alt_tracking_numbers TEXT,
@@ -69,10 +68,7 @@ export function initDb(dbPath: string = process.env.TRACKER_DB_PATH || 'tracker.
       item_summary TEXT,
       status TEXT NOT NULL DEFAULT 'ordered',
       latest_location TEXT,
-      ordered_at_iso TEXT,
       updated_at_iso TEXT NOT NULL DEFAULT '',
-      estimated_delivery_iso TEXT,
-      tracker_registered INTEGER NOT NULL DEFAULT 0,
       is_misc INTEGER NOT NULL DEFAULT 0,
       last_event_text TEXT,
       last_event_time_iso TEXT,
@@ -174,7 +170,6 @@ export function saveTokens(tokens: OAuthTokens): void {
 interface PackageRow {
   id: number;
   thread_id: string;
-  last_gmail_message_id: string;
   order_id: string | null;
   tracking_number: string | null;
   alt_tracking_numbers: string | null;
@@ -183,10 +178,7 @@ interface PackageRow {
   item_summary: string | null;
   status: PackageStatus;
   latest_location: string | null;
-  ordered_at_iso: string | null;
   updated_at_iso: string;
-  estimated_delivery_iso: string | null;
-  tracker_registered: number;
   is_misc: number;
   last_event_text: string | null;
   last_event_time_iso: string | null;
@@ -219,7 +211,6 @@ function toRecord(row: PackageRow): PackageRecord {
   return {
     id: row.id,
     threadId: row.thread_id,
-    lastGmailMessageId: row.last_gmail_message_id,
     orderId: row.order_id,
     trackingNumber: row.tracking_number,
     altTrackingNumbers: parseAltTracking(row.alt_tracking_numbers),
@@ -227,12 +218,8 @@ function toRecord(row: PackageRow): PackageRecord {
     merchant: row.merchant,
     itemSummary: row.item_summary,
     status: row.status,
-    statusRank: STATUS_RANKS[row.status] ?? 1,
     latestLocation: row.latest_location,
-    orderedAtIso: row.ordered_at_iso,
     updatedAtIso: row.updated_at_iso,
-    estimatedDeliveryIso: row.estimated_delivery_iso,
-    trackerRegistered: Boolean(row.tracker_registered),
     isMisc: Boolean(row.is_misc),
     lastEventText: row.last_event_text,
     lastEventTimeIso: row.last_event_time_iso,
@@ -328,7 +315,6 @@ function findMatch(threadId: string, orderId: string | null, merchant: string | 
 
 export interface ReconcileInput {
   threadId: string;
-  messageId: string;
   shipment: ExtractedShipment;
   receivedAtIso: string;
 }
@@ -349,7 +335,7 @@ export interface ReconcileInput {
  *   - otherwise → new Misc order (`ordered`, is_misc = 1).
  */
 export function reconcilePackage(input: ReconcileInput): PackageRecord {
-  const { threadId, messageId, shipment: extracted, receivedAtIso } = input;
+  const { threadId, shipment: extracted, receivedAtIso } = input;
   // Extractors sometimes report a carrier code as the order ID (e.g. a Česká pošta email for a
   // UNIQLO parcel). If no tracking number was found and the "order" is a code we already track,
   // it is that parcel's tracking number.
@@ -362,7 +348,7 @@ export function reconcilePackage(input: ReconcileInput): PackageRecord {
   const merchant = trimOrNull(shipment.merchant);
   const carrier = trimOrNull(shipment.carrier);
   const itemSummary = trimOrNull(shipment.itemSummary);
-  const touched = { last_gmail_message_id: messageId, updated_at_iso: receivedAtIso };
+  const touched = { updated_at_iso: receivedAtIso };
 
   if (tracking) {
     const known = findByTracking(tracking);
@@ -392,7 +378,6 @@ export function reconcilePackage(input: ReconcileInput): PackageRecord {
         merchant: match.merchant || merchant,
         carrier: carrier || match.carrier,
         item_summary: match.item_summary || itemSummary,
-        tracker_registered: 0,
         ...(promote ? { is_misc: 0, status: 'shipped' as const } : {}),
       });
       absorbOrderSiblings(match.id, merchant);
@@ -410,7 +395,6 @@ export function reconcilePackage(input: ReconcileInput): PackageRecord {
       item_summary: itemSummary,
       status: 'shipped',
       is_misc: 0,
-      tracker_registered: 0,
     });
     adoptAlternates(id, tracking, shipment.altTrackingNumbers);
     return toRecord(getRow(id)!);
@@ -420,9 +404,7 @@ export function reconcilePackage(input: ReconcileInput): PackageRecord {
   if (!orderId && !merchant) {
     return {
       threadId,
-      lastGmailMessageId: messageId,
       status: 'ordered',
-      statusRank: STATUS_RANKS.ordered,
       isMisc: true,
       updatedAtIso: receivedAtIso,
     };
@@ -450,8 +432,6 @@ export function reconcilePackage(input: ReconcileInput): PackageRecord {
     status: 'ordered',
     last_event_text: trimOrNull(shipment.lastEventText),
     is_misc: 1,
-    tracker_registered: 0,
-    ordered_at_iso: receivedAtIso,
   });
   return toRecord(getRow(id)!);
 }
@@ -530,13 +510,10 @@ function mergeRows(target: PackageRow, dups: PackageRow[], preferredPrimary?: st
     item_summary: rows.map((r) => r.item_summary).reduce((a, b) => longer(a, b), null as string | null),
     status,
     is_misc: primary ? owner.is_misc : Math.min(...rows.map((r) => r.is_misc)),
-    tracker_registered: owner.tracker_registered,
     latest_location: pick('latest_location'),
     last_event_text: pick('last_event_text'),
     last_event_time_iso: pick('last_event_time_iso'),
     events_json: pick('events_json'),
-    estimated_delivery_iso: pick('estimated_delivery_iso'),
-    ordered_at_iso: rows.map((r) => r.ordered_at_iso).filter(Boolean).sort()[0] ?? null,
     thread_id: target.thread_id || pick('thread_id') || '',
   };
   updateRow(target.id, merged);
@@ -751,7 +728,6 @@ export function setPackageTrackingNumber(id: number, trackingNumber: string): bo
     is_misc: 0,
     misc_pinned: 0,
     status: 'shipped',
-    tracker_registered: 0,
     updated_at_iso: new Date().toISOString(),
   });
   return true;
@@ -776,10 +752,6 @@ export function deletePackage(id: number): boolean {
   return getDb().prepare('DELETE FROM packages WHERE id = ?').run(id).changes > 0;
 }
 
-export function markPackageRegistered(trackingNumber: string): void {
-  getDb().prepare('UPDATE packages SET tracker_registered = 1 WHERE tracking_number = ?').run(trackingNumber);
-}
-
 // ---------------------------------------------------------------------------
 // Carrier (17TRACK) updates
 // ---------------------------------------------------------------------------
@@ -795,7 +767,6 @@ const CARRIER_FIELDS = [
   'last_event_text',
   'last_event_time_iso',
   'events_json',
-  'estimated_delivery_iso',
 ] as const satisfies ReadonlyArray<keyof PackageRow>;
 
 /**
@@ -818,7 +789,6 @@ export function applyCarrierUpdate(update: CarrierWebhookUpdate): 'unmatched' | 
       last_event_text = COALESCE(NULLIF(?, ''), last_event_text),
       last_event_time_iso = COALESCE(NULLIF(?, ''), last_event_time_iso),
       events_json = COALESCE(NULLIF(?, ''), events_json),
-      estimated_delivery_iso = COALESCE(NULLIF(?, ''), estimated_delivery_iso),
       carrier_checked_at_iso = COALESCE(NULLIF(?, ''), carrier_checked_at_iso),
       updated_at_iso = MAX(updated_at_iso, ?)
     WHERE id = ?
@@ -829,7 +799,6 @@ export function applyCarrierUpdate(update: CarrierWebhookUpdate): 'unmatched' | 
     update.lastEventText ?? '',
     update.lastEventTimeIso ?? '',
     update.eventsJson ?? '',
-    update.estimatedDeliveryIso ?? '',
     update.carrierCheckedAtIso ?? '',
     update.updatedAtIso ?? new Date().toISOString(),
     existing.id
@@ -861,7 +830,6 @@ export function insertFromCarrier(
     last_event_time_iso: update.lastEventTimeIso ?? null,
     events_json: update.eventsJson ?? null,
     carrier_checked_at_iso: update.carrierCheckedAtIso ?? null,
-    tracker_registered: 1,
     is_misc: 0,
     updated_at_iso: update.updatedAtIso ?? new Date().toISOString(),
   });

@@ -59,7 +59,7 @@ The file is `TRACKER_DB_PATH` (default `./tracker.sqlite`), opened in WAL mode w
 | Column | Notes |
 |---|---|
 | `id` | autoincrement |
-| `thread_id`, `last_gmail_message_id` | Gmail thread and the latest message that touched the row |
+| `thread_id` | Gmail thread of the emails that created or updated the row |
 | `order_id` | merchant order reference |
 | `tracking_number` | unique when non-empty |
 | `alt_tracking_numbers` | JSON array of earlier codes (carrier handovers) |
@@ -67,9 +67,11 @@ The file is `TRACKER_DB_PATH` (default `./tracker.sqlite`), opened in WAL mode w
 | `status` | `ordered`, `shipped`, `out_for_delivery`, `delivered` or `exception` |
 | `latest_location`, `last_event_text`, `last_event_time_iso` | latest carrier event; for Misc orders, `last_event_text` is the email note (pickup PIN, …) |
 | `events_json` | JSON array of `{ timeIso, description, location }` checkpoints |
-| `ordered_at_iso`, `updated_at_iso`, `estimated_delivery_iso` | ISO-8601 |
-| `tracker_registered` | 0/1: already added to the 17TRACK account |
+| `updated_at_iso` | ISO-8601: last email, carrier event or manual edit that touched the row |
+| `carrier_checked_at_iso` | when 17TRACK last queried the carrier (`FCompleteUpdate`), shown as **checked** |
 | `is_misc` | 0/1: Misc/manual order |
+| `misc_pinned` | 0/1: moved to Manual by hand, so carrier sync won't promote it back |
+| `is_hidden` | 0/1: hidden from the dashboard (still synced) |
 
 ### `processed_emails`
 

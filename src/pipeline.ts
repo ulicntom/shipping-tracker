@@ -132,7 +132,6 @@ export async function ingestEmails(emails: ParsedEmail[]): Promise<number> {
       for (const shipment of shipments) {
         reconcilePackage({
           threadId: email.threadId,
-          messageId: email.gmailMessageId,
           shipment,
           receivedAtIso: email.receivedAtIso,
         });

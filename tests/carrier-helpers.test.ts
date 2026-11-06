@@ -5,7 +5,6 @@ import {
   closeDb,
   reconcilePackage,
   getTrackedPackages,
-  markPackageRegistered,
   updatePackageFromCarrier,
   getPackageById,
 } from '../src/db.ts';
@@ -18,19 +17,17 @@ afterEach(() => {
   closeDb();
 });
 
-test('getTrackedPackages lists only tracked packages and markPackageRegistered flags them', () => {
+test('getTrackedPackages lists only packages with a tracking number', () => {
   // Package without tracking number (ordered only)
   reconcilePackage({
     threadId: 'th-1',
-    messageId: 'msg-1',
     receivedAtIso: '2026-11-01T10:00:00.000Z',
     shipment: { isShipping: true, status: 'ordered', merchant: 'Amazon' },
   });
 
   // Package with tracking number
-  const pkg2 = reconcilePackage({
+  reconcilePackage({
     threadId: 'th-2',
-    messageId: 'msg-2',
     receivedAtIso: '2026-11-01T11:00:00.000Z',
     shipment: {
       isShipping: true,
@@ -44,16 +41,11 @@ test('getTrackedPackages lists only tracked packages and markPackageRegistered f
   assert.strictEqual(tracked.length, 1);
   assert.strictEqual(tracked[0].trackingNumber, '1Z9999999999999999');
   assert.strictEqual(tracked[0].carrier, 'UPS');
-  assert.strictEqual(tracked[0].trackerRegistered, false);
-
-  markPackageRegistered('1Z9999999999999999');
-  assert.strictEqual(getPackageById(pkg2.id!)!.trackerRegistered, true);
 });
 
-test('updatePackageFromCarrier updates package location, status, and delivery estimate', () => {
+test('updatePackageFromCarrier updates package location and status', () => {
   const initial = reconcilePackage({
     threadId: 'th-3',
-    messageId: 'msg-3',
     receivedAtIso: '2026-11-01T10:00:00.000Z',
     shipment: {
       isShipping: true,
@@ -68,7 +60,6 @@ test('updatePackageFromCarrier updates package location, status, and delivery es
     status: 'out_for_delivery',
     latestLocation: 'Austin, TX Distribution Center',
     lastEventText: 'Out for delivery by 6:00 PM',
-    estimatedDeliveryIso: '2026-11-02T18:00:00.000Z',
   });
 
   assert.strictEqual(updated, true);
@@ -76,16 +67,13 @@ test('updatePackageFromCarrier updates package location, status, and delivery es
   const pkg = getPackageById(initial.id!);
   assert.ok(pkg);
   assert.strictEqual(pkg.status, 'out_for_delivery');
-  assert.strictEqual(pkg.statusRank, 3);
   assert.strictEqual(pkg.latestLocation, 'Austin, TX Distribution Center');
   assert.strictEqual(pkg.lastEventText, 'Out for delivery by 6:00 PM');
-  assert.strictEqual(pkg.estimatedDeliveryIso, '2026-11-02T18:00:00.000Z');
 });
 
 test('updatePackageFromCarrier prevents status downgrade', () => {
   const initial = reconcilePackage({
     threadId: 'th-4',
-    messageId: 'msg-4',
     receivedAtIso: '2026-11-01T10:00:00.000Z',
     shipment: {
       isShipping: true,
@@ -104,7 +92,6 @@ test('updatePackageFromCarrier prevents status downgrade', () => {
 
   const deliveredPkg = getPackageById(initial.id!);
   assert.strictEqual(deliveredPkg!.status, 'delivered');
-  assert.strictEqual(deliveredPkg!.statusRank, 4);
 
   // Attempt to update with an earlier status like 'shipped' (rank 2)
   const updated = updatePackageFromCarrier({
@@ -118,7 +105,6 @@ test('updatePackageFromCarrier prevents status downgrade', () => {
   const pkg = getPackageById(initial.id!);
   assert.ok(pkg);
   assert.strictEqual(pkg.status, 'delivered', 'Must not regress from delivered to shipped');
-  assert.strictEqual(pkg.statusRank, 4);
   assert.strictEqual(pkg.lastEventText, 'Delayed scan notice');
 });
 

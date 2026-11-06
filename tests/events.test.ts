@@ -101,10 +101,8 @@ test('renderEventCell renders empty placeholder, single event, and expandable de
   // Case 1: Empty
   const emptyPkg: PackageRecord = {
     threadId: 'th-1',
-    lastGmailMessageId: 'msg-1',
     merchant: 'Amazon',
     status: 'ordered',
-    statusRank: 1,
     updatedAtIso: '2026-10-20T10:00:00Z',
   };
   assert.strictEqual(renderEventCell(emptyPkg), '<span class="muted">-</span>');
@@ -112,10 +110,8 @@ test('renderEventCell renders empty placeholder, single event, and expandable de
   // Case 2: Single event with location and timestamp
   const singlePkg: PackageRecord = {
     threadId: 'th-2',
-    lastGmailMessageId: 'msg-2',
     merchant: 'Alza',
     status: 'out_for_delivery',
-    statusRank: 3,
     lastEventText: 'Ready for pickup at AlzaBox',
     latestLocation: 'Prague 7',
     lastEventTimeIso: '2026-10-25T11:45:00.000Z',
@@ -134,10 +130,8 @@ test('renderEventCell renders empty placeholder, single event, and expandable de
   ];
   const multiPkg: PackageRecord = {
     threadId: 'th-3',
-    lastGmailMessageId: 'msg-3',
     merchant: 'AliExpress',
     status: 'delivered',
-    statusRank: 4,
     lastEventText: 'Delivered',
     latestLocation: 'Prague',
     lastEventTimeIso: '2026-10-24T15:30:00Z',
@@ -157,7 +151,6 @@ test('updatePackageFromCarrier persists last event text, time, and checkpoint hi
   // Insert initial package
   reconcilePackage({
     threadId: 'th-persist-1',
-    messageId: 'msg-persist-1',
     receivedAtIso: '2026-10-20T10:00:00Z',
     shipment: {
       isShipping: true,
@@ -199,7 +192,6 @@ test('updatePackageFromCarrier ignores updates for an earlier handover code', ()
   // First insert with handover: primary DR4631417236E and alt AP00100104770983
   reconcilePackage({
     threadId: 'th-handover',
-    messageId: 'msg-1',
     receivedAtIso: '2026-10-10T10:00:00Z',
     shipment: {
       isShipping: true,
@@ -212,7 +204,6 @@ test('updatePackageFromCarrier ignores updates for an earlier handover code', ()
 
   reconcilePackage({
     threadId: 'th-handover',
-    messageId: 'msg-2',
     receivedAtIso: '2026-10-12T10:00:00Z',
     shipment: {
       isShipping: true,
@@ -288,7 +279,7 @@ test('parseTrackItem carries 17TRACK\'s own carrier-query time, which is not a d
 });
 
 test('renderEventCell shows the event and location only, never a timestamp', () => {
-  const base = { threadId: 'th', lastGmailMessageId: 'msg', merchant: 'MCHOSE', statusRank: 2 } as const;
+  const base = { threadId: 'th', merchant: 'MCHOSE' } as const;
   const withEvent: PackageRecord = {
     ...base,
     status: 'shipped',
@@ -309,10 +300,8 @@ test('renderEventCell shows the event and location only, never a timestamp', () 
 test('the dashboard reports 17TRACK freshness and the email touch separately', () => {
   const pkg: PackageRecord = {
     threadId: 'th',
-    lastGmailMessageId: 'msg',
     merchant: 'AliExpress',
     status: 'shipped',
-    statusRank: 2,
     trackingNumber: 'DR4631417236E',
     lastEventText: 'Import customs clearance complete',
     lastEventTimeIso: '2026-11-03T12:38:42.000Z',
@@ -337,7 +326,7 @@ test('the dashboard reports 17TRACK freshness and the email touch separately', (
   assert.ok(renderDashboardHtml([fresh], true).includes('>checked</span><span class="muted">not yet'));
 
   // Delivered codes are archived at 17TRACK and never queried again, so "checked" is meaningless
-  const done: PackageRecord = { ...pkg, status: 'delivered', statusRank: 4, carrierCheckedAtIso: null };
+  const done: PackageRecord = { ...pkg, status: 'delivered', carrierCheckedAtIso: null };
   const deliveredHtml = renderDashboardHtml([done], true);
   assert.ok(!deliveredHtml.includes('not yet'), deliveredHtml.slice(deliveredHtml.indexOf('Delivered (')));
   assert.ok(deliveredHtml.includes('>updated</span><span>05 Nov, 17:27'), cell(deliveredHtml));

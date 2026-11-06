@@ -69,7 +69,6 @@ export interface TrackingCheckpoint {
 export interface PackageRecord {
   id?: number;
   threadId: string;
-  lastGmailMessageId: string;
   orderId?: string | null;
   trackingNumber?: string | null;
   altTrackingNumbers?: string[] | null;
@@ -77,12 +76,8 @@ export interface PackageRecord {
   merchant?: string | null;
   itemSummary?: string | null;
   status: PackageStatus;
-  statusRank: number;
   latestLocation?: string | null;
-  orderedAtIso?: string | null;
   updatedAtIso: string;
-  estimatedDeliveryIso?: string | null;
-  trackerRegistered?: boolean;
   isMisc?: boolean;
   lastEventText?: string | null;
   lastEventTimeIso?: string | null;
@@ -103,7 +98,6 @@ export interface CarrierWebhookUpdate {
   lastEventText?: string;
   lastEventTimeIso?: string;
   eventsJson?: string;
-  estimatedDeliveryIso?: string;
   updatedAtIso?: string;
   /** 17TRACK's own "Tracked" time: when it last finished asking the carrier. */
   carrierCheckedAtIso?: string;

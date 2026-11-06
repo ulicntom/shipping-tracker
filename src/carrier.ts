@@ -14,7 +14,6 @@ import {
   insertFromCarrier,
   markMiscByTracking,
   markMiscPinnedByTracking,
-  markPackageRegistered,
   updatePackageFromCarrier,
 } from './db.ts';
 
@@ -512,14 +511,10 @@ export async function sync17TrackBuyer(
   const requested = new Set(trackingNumbers);
 
   for (const num of trackingNumbers) {
-    if (listed.has(num)) {
-      markPackageRegistered(num);
-      continue;
-    }
+    if (listed.has(num)) continue;
     try {
       const added = await addTrack(cookies, num);
       if (added.ok) {
-        markPackageRegistered(num);
         console.log(`[17TRACK] Added package ${num} to tracking list`);
         // If 17TRACK returned no ID, the remark is set on the next sync once the code is listed
         const pkg = getPackageByTracking(num);
@@ -701,7 +696,6 @@ export async function importDbPackagesTo17Track(
           result.errors.push(`Failed to register ${num}: ${added.message}`);
         } else {
           result.registered++;
-          markPackageRegistered(num);
           console.log(`[17TRACK IMPORT] Registered ${num} (${pkg.merchant || 'Unknown'})`);
           if (!added.trackInfoId) {
             // Some responses omit the new ID; look it up in the refreshed list
@@ -713,8 +707,6 @@ export async function importDbPackagesTo17Track(
       } catch (err) {
         result.errors.push(`Add ${num} error: ${err instanceof Error ? err.message : String(err)}`);
       }
-    } else {
-      markPackageRegistered(num);
     }
 
     if (!entry?.trackInfoId) continue;

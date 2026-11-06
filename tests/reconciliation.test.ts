@@ -23,7 +23,6 @@ afterEach(() => {
 test('reconcilePackage inserts a new ordered package when no match exists', () => {
   const pkg = reconcilePackage({
     threadId: 'thread-1',
-    messageId: 'msg-1',
     receivedAtIso: '2026-11-01T10:00:00.000Z',
     shipment: {
       isShipping: true,
@@ -39,16 +38,13 @@ test('reconcilePackage inserts a new ordered package when no match exists', () =
   assert.strictEqual(pkg.orderId, '112-9999999-1234567');
   assert.strictEqual(pkg.merchant, 'Amazon');
   assert.strictEqual(pkg.status, 'ordered');
-  assert.strictEqual(pkg.statusRank, 1);
   assert.strictEqual(pkg.trackingNumber, null);
-  assert.strictEqual(pkg.orderedAtIso, '2026-11-01T10:00:00.000Z');
 });
 
 test('reconcilePackage updates existing package via thread_id when tracking number is assigned', () => {
   // 1. Initial Order Email
   const initial = reconcilePackage({
     threadId: 'thread-1',
-    messageId: 'msg-1',
     receivedAtIso: '2026-11-01T10:00:00.000Z',
     shipment: {
       isShipping: true,
@@ -62,7 +58,6 @@ test('reconcilePackage updates existing package via thread_id when tracking numb
   // 2. Shipment Email in same thread with tracking number
   const shipped = reconcilePackage({
     threadId: 'thread-1',
-    messageId: 'msg-2',
     receivedAtIso: '2026-11-02T12:00:00.000Z',
     shipment: {
       isShipping: true,
@@ -78,15 +73,12 @@ test('reconcilePackage updates existing package via thread_id when tracking numb
   assert.strictEqual(shipped.merchant, 'Amazon', 'Must preserve merchant');
   assert.strictEqual(shipped.itemSummary, 'Mechanical Keyboard', 'Must preserve item summary');
   assert.strictEqual(shipped.status, 'shipped');
-  assert.strictEqual(shipped.statusRank, 2);
-  assert.strictEqual(shipped.lastGmailMessageId, 'msg-2');
 });
 
 test('reconcilePackage prevents status regression on out-of-order emails', () => {
   // 1. Initial package shipped
   const initial = reconcilePackage({
     threadId: 'thread-2',
-    messageId: 'msg-10',
     receivedAtIso: '2026-11-02T16:00:00.000Z',
     shipment: {
       isShipping: true,
@@ -106,12 +98,10 @@ test('reconcilePackage prevents status regression on out-of-order emails', () =>
 
   const delivered = getPackageById(initial.id!)!;
   assert.strictEqual(delivered.status, 'delivered');
-  assert.strictEqual(delivered.statusRank, 4);
 
   // 2. An older receipt / confirmation email arrives out-of-order with status 'ordered'
   const outOfOrder = reconcilePackage({
     threadId: 'thread-2',
-    messageId: 'msg-11',
     receivedAtIso: '2026-11-01T08:00:00.000Z',
     shipment: {
       isShipping: true,
@@ -123,7 +113,6 @@ test('reconcilePackage prevents status regression on out-of-order emails', () =>
 
   assert.strictEqual(outOfOrder.id, delivered.id);
   assert.strictEqual(outOfOrder.status, 'delivered', 'Must not regress from delivered to ordered');
-  assert.strictEqual(outOfOrder.statusRank, 4);
   assert.strictEqual(outOfOrder.itemSummary, 'Headphones', 'Must preserve item summary');
 });
 
@@ -131,7 +120,6 @@ test('reconcilePackage matches by merchant + order_id across different thread ID
   // 1. Initial email in thread A
   const p1 = reconcilePackage({
     threadId: 'thread-A',
-    messageId: 'msg-A',
     receivedAtIso: '2026-11-01T10:00:00.000Z',
     shipment: {
       isShipping: true,
@@ -145,7 +133,6 @@ test('reconcilePackage matches by merchant + order_id across different thread ID
   // 2. Shipping email sent as a new separate thread B from Apple with same orderId
   const p2 = reconcilePackage({
     threadId: 'thread-B',
-    messageId: 'msg-B',
     receivedAtIso: '2026-11-02T11:00:00.000Z',
     shipment: {
       isShipping: true,
@@ -168,7 +155,6 @@ test('reconcilePackage merges two previously separate records when tracking and 
   // Record 1: Order confirmation without tracking
   const orderRecord = reconcilePackage({
     threadId: 'uniqlo-order-thread',
-    messageId: 'uniqlo-order-msg',
     receivedAtIso: '2026-10-19T10:00:00.000Z',
     shipment: {
       isShipping: true,
@@ -182,7 +168,6 @@ test('reconcilePackage merges two previously separate records when tracking and 
   // Record 2: Carrier notification with tracking but initially without order ID
   const carrierRecord = reconcilePackage({
     threadId: 'cpost-thread',
-    messageId: 'cpost-msg',
     receivedAtIso: '2026-10-21T08:00:00.000Z',
     shipment: {
       isShipping: true,
@@ -198,7 +183,6 @@ test('reconcilePackage merges two previously separate records when tracking and 
   // Email 3: Handover email linking BOTH order ID and tracking number
   const merged = reconcilePackage({
     threadId: 'dhl-thread',
-    messageId: 'dhl-msg',
     receivedAtIso: '2026-10-22T09:00:00.000Z',
     shipment: {
       isShipping: true,
@@ -223,7 +207,6 @@ test('reconcilePackage archives previous tracking number into altTrackingNumbers
   // 1. Initial export leg (Cainiao)
   const initial = reconcilePackage({
     threadId: 'ali-export-thread',
-    messageId: 'ali-export-msg',
     receivedAtIso: '2026-10-28T10:00:00.000Z',
     shipment: {
       isShipping: true,
@@ -242,7 +225,6 @@ test('reconcilePackage archives previous tracking number into altTrackingNumbers
   // 2. Destination domestic handover (Czech Post code assigned for same order)
   const handover = reconcilePackage({
     threadId: 'ali-domestic-thread',
-    messageId: 'ali-domestic-msg',
     receivedAtIso: '2026-10-30T12:00:00.000Z',
     shipment: {
       isShipping: true,
@@ -264,7 +246,6 @@ test('reconcilePackage does not conflate different orders sharing the same threa
   // Order 1 (Diamond Stone)
   const order1 = reconcilePackage({
     threadId: 'digest-thread',
-    messageId: 'msg-digest-1',
     receivedAtIso: '2026-10-22T08:00:00.000Z',
     shipment: {
       isShipping: true,
@@ -280,7 +261,6 @@ test('reconcilePackage does not conflate different orders sharing the same threa
   // Order 2 (Baseus Charger) sharing threadId from a digest email
   const order2 = reconcilePackage({
     threadId: 'digest-thread',
-    messageId: 'msg-digest-1',
     receivedAtIso: '2026-10-22T08:00:00.000Z',
     shipment: {
       isShipping: true,
@@ -342,7 +322,6 @@ test('reconciliation maintains strict multi-merchant isolation and never merges 
   // 1. AliExpress Baseus charger
   const baseus = reconcilePackage({
     threadId: 'th-baseus',
-    messageId: 'msg-baseus-1',
     receivedAtIso: '2026-10-20T10:00:00.000Z',
     shipment: {
       isShipping: true,
@@ -358,7 +337,6 @@ test('reconciliation maintains strict multi-merchant isolation and never merges 
   // 2. AliExpress DualShock USB board
   const dualshock = reconcilePackage({
     threadId: 'th-dualshock',
-    messageId: 'msg-dualshock-1',
     receivedAtIso: '2026-10-21T11:00:00.000Z',
     shipment: {
       isShipping: true,
@@ -374,7 +352,6 @@ test('reconciliation maintains strict multi-merchant isolation and never merges 
   // 3. AliExpress Diamond stone
   const diamond = reconcilePackage({
     threadId: 'th-diamond',
-    messageId: 'msg-diamond-1',
     receivedAtIso: '2026-10-22T08:00:00.000Z',
     shipment: {
       isShipping: true,
@@ -390,7 +367,6 @@ test('reconciliation maintains strict multi-merchant isolation and never merges 
   // 4. MCHOSE mouse
   const mchose = reconcilePackage({
     threadId: 'th-mchose',
-    messageId: 'msg-mchose-1',
     receivedAtIso: '2026-10-23T14:00:00.000Z',
     shipment: {
       isShipping: true,
@@ -406,7 +382,6 @@ test('reconciliation maintains strict multi-merchant isolation and never merges 
   // 5. Uniqlo order confirmation + DHL shipment
   reconcilePackage({
     threadId: 'th-uniqlo-order',
-    messageId: 'msg-uniqlo-1',
     receivedAtIso: '2026-10-19T23:51:33.000Z',
     shipment: {
       isShipping: true,
@@ -419,7 +394,6 @@ test('reconciliation maintains strict multi-merchant isolation and never merges 
 
   const uniqloShipped = reconcilePackage({
     threadId: 'th-uniqlo-ship',
-    messageId: 'msg-uniqlo-2',
     receivedAtIso: '2026-10-21T09:00:00.000Z',
     shipment: {
       isShipping: true,
@@ -435,7 +409,6 @@ test('reconciliation maintains strict multi-merchant isolation and never merges 
   // 6. Alza LED bulb
   const alza = reconcilePackage({
     threadId: 'th-alza',
-    messageId: 'msg-alza-1',
     receivedAtIso: '2026-11-02T02:32:00.000Z',
     shipment: {
       isShipping: true,
@@ -451,7 +424,6 @@ test('reconciliation maintains strict multi-merchant isolation and never merges 
   // 7. GTS Alive package via GLS to AlzaBox
   const gts = reconcilePackage({
     threadId: 'th-gls',
-    messageId: 'msg-gls-1',
     receivedAtIso: '2026-10-21T10:35:00.000Z',
     shipment: {
       isShipping: true,
@@ -466,7 +438,6 @@ test('reconciliation maintains strict multi-merchant isolation and never merges 
   // 8. Bogus delivery status update with "N/A" tracking number attempting to match Baseus
   const bogusUpdate = reconcilePackage({
     threadId: 'th-bogus',
-    messageId: 'msg-bogus-1',
     receivedAtIso: '2026-11-03T13:38:00.000Z',
     shipment: {
       isShipping: true,
@@ -525,13 +496,11 @@ test('reconciliation maintains strict multi-merchant isolation and never merges 
 test('reconcilePackage matches tracking numbers case-insensitively', () => {
   const first = reconcilePackage({
     threadId: 'th-case-1',
-    messageId: 'msg-case-1',
     receivedAtIso: '2026-10-20T10:00:00.000Z',
     shipment: { isShipping: true, trackingNumber: 'LR296447985NL', merchant: 'AliExpress', status: 'shipped' },
   });
   const second = reconcilePackage({
     threadId: 'th-case-2',
-    messageId: 'msg-case-2',
     receivedAtIso: '2026-10-21T10:00:00.000Z',
     shipment: { isShipping: true, trackingNumber: 'lr296447985nl', itemSummary: 'Baseus charger', status: 'shipped' },
   });
@@ -542,7 +511,6 @@ test('reconcilePackage matches tracking numbers case-insensitively', () => {
 test('reconcilePackage joins a truncated long order ID to the full one and keeps the full ID', () => {
   const tracked = reconcilePackage({
     threadId: 'th-uq-ship',
-    messageId: 'msg-uq-ship',
     receivedAtIso: '2026-10-21T10:00:00.000Z',
     shipment: {
       isShipping: true,
@@ -554,7 +522,6 @@ test('reconcilePackage joins a truncated long order ID to the full one and keeps
   });
   const delivered = reconcilePackage({
     threadId: 'th-uq-done',
-    messageId: 'msg-uq-done',
     receivedAtIso: '2026-10-23T10:00:00.000Z',
     shipment: {
       isShipping: true,
@@ -573,13 +540,11 @@ test('reconcilePackage joins a truncated long order ID to the full one and keeps
 test('untracked emails in one thread with different order IDs stay separate', () => {
   const a = reconcilePackage({
     threadId: 'th-shared',
-    messageId: 'msg-shared-1',
     receivedAtIso: '2026-10-21T10:00:00.000Z',
     shipment: { isShipping: true, orderId: 'ORDER-11111', merchant: 'IKEA', status: 'ordered' },
   });
   const b = reconcilePackage({
     threadId: 'th-shared',
-    messageId: 'msg-shared-2',
     receivedAtIso: '2026-10-22T10:00:00.000Z',
     shipment: { isShipping: true, orderId: 'ORDER-22222', merchant: 'IKEA', status: 'ordered' },
   });
@@ -612,7 +577,6 @@ test('one order with several tracking codes (cold-start rows + AliExpress email)
   for (const trackingNumber of ['AP00100104267837', 'AP00100104770983', 'DR4631417236E']) {
     reconcilePackage({
       threadId: 'th-ali',
-      messageId: 'msg-ali',
       receivedAtIso: '2026-11-03T11:38:00.000Z',
       shipment: { isShipping: true, orderId: '3077428918307671', trackingNumber, merchant: 'AliExpress', status: 'shipped' },
     });
@@ -630,7 +594,6 @@ test('one order with several tracking codes (cold-start rows + AliExpress email)
   // A later email repeating an old code changes nothing
   reconcilePackage({
     threadId: 'th-ali-2',
-    messageId: 'msg-ali-2',
     receivedAtIso: '2026-11-04T09:00:00.000Z',
     shipment: { isShipping: true, orderId: '3077428918307671', trackingNumber: 'AP00100104267837', merchant: 'AliExpress', status: 'shipped' },
   });
@@ -653,11 +616,11 @@ test('npm run dedupe folds existing same-order rows into one package', () => {
 
 test('a known tracking code reported as the order ID updates that package instead of creating a Misc row', () => {
   const uniqlo = reconcilePackage({
-    threadId: 'th-uq', messageId: 'm-uq', receivedAtIso: '2026-10-21T10:00:00.000Z',
+    threadId: 'th-uq', receivedAtIso: '2026-10-21T10:00:00.000Z',
     shipment: { isShipping: true, orderId: '0720009032610192351-3649415', trackingNumber: 'CE471904212DE', merchant: 'UNIQLO', status: 'shipped' },
   });
   const post = reconcilePackage({
-    threadId: 'th-cp', messageId: 'm-cp', receivedAtIso: '2026-10-22T10:00:00.000Z',
+    threadId: 'th-cp', receivedAtIso: '2026-10-22T10:00:00.000Z',
     shipment: { isShipping: true, orderId: 'CE471904212DE', merchant: 'Unknown', itemSummary: 'MZ Obchodní balík', status: 'ordered' },
   });
   assert.strictEqual(post.id, uniqlo.id);
@@ -668,11 +631,11 @@ test('a known tracking code reported as the order ID updates that package instea
 
 test('an alternate code the extractor attributes wrongly cannot merge another order', () => {
   reconcilePackage({
-    threadId: 'a', messageId: 'a', receivedAtIso: '2026-10-01T00:00:00Z',
+    threadId: 'a', receivedAtIso: '2026-10-01T00:00:00Z',
     shipment: { isShipping: true, orderId: '3076342289097671', trackingNumber: 'AP00841861653304', merchant: 'AliExpress', status: 'shipped' },
   });
   reconcilePackage({
-    threadId: 'b', messageId: 'b', receivedAtIso: '2026-10-02T00:00:00Z',
+    threadId: 'b', receivedAtIso: '2026-10-02T00:00:00Z',
     shipment: {
       isShipping: true, orderId: '3077416781427671', trackingNumber: 'LR296447985NL', merchant: 'AliExpress', status: 'shipped',
       altTrackingNumbers: ['AP00841861653304', '3077416781427671'],
@@ -690,7 +653,7 @@ test('merging an orphan via an email alternate takes status from the code the em
     { merchant: 'AliExpress', itemSummary: 'x' }
   );
   const pkg = reconcilePackage({
-    threadId: 'c', messageId: 'c', receivedAtIso: '2026-11-03T00:00:00Z',
+    threadId: 'c', receivedAtIso: '2026-11-03T00:00:00Z',
     shipment: {
       isShipping: true, orderId: '3077428918307671', trackingNumber: 'DR4631417236E', merchant: 'AliExpress', status: 'shipped',
       altTrackingNumbers: ['AP00100104267837'],

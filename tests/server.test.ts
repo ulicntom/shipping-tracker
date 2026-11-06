@@ -59,7 +59,6 @@ test('trackingUrl links any code to its 17TRACK page', () => {
 test('GET / renders dashboard with packages', async () => {
   reconcilePackage({
     threadId: 'th-1',
-    messageId: 'msg-1',
     receivedAtIso: '2026-11-02T12:00:00.000Z',
     shipment: {
       isShipping: true,
@@ -110,7 +109,6 @@ test('the dashboard loads its script from /app.js, which is valid JavaScript', a
 test('GET /api/packages returns JSON array', async () => {
   reconcilePackage({
     threadId: 'th-2',
-    messageId: 'msg-2',
     receivedAtIso: '2026-11-02T14:00:00.000Z',
     shipment: {
       isShipping: true,
@@ -134,7 +132,6 @@ test('GET /api/packages returns JSON array', async () => {
 test('POST /api/packages/:id/status manually updates package status', async () => {
   const pkg = reconcilePackage({
     threadId: 'th-manual-1',
-    messageId: 'msg-manual-1',
     receivedAtIso: '2026-11-02T10:00:00.000Z',
     shipment: {
       isShipping: true,
@@ -356,7 +353,6 @@ test('a Basic auth header is still accepted for scripts', async () => {
 test('state-changing requests from another origin are rejected', async () => {
   const pkg = reconcilePackage({
     threadId: 'th-csrf',
-    messageId: 'msg-csrf',
     receivedAtIso: '2026-11-02T10:00:00.000Z',
     shipment: { isShipping: true, trackingNumber: 'TEST777777', carrier: 'Carrier', status: 'shipped' },
   });
@@ -377,7 +373,6 @@ test('state-changing requests from another origin are rejected', async () => {
 test('POST /api/packages/:id/status rejects unknown statuses', async () => {
   const pkg = reconcilePackage({
     threadId: 'th-bad-status',
-    messageId: 'msg-bad-status',
     receivedAtIso: '2026-11-02T10:00:00.000Z',
     shipment: { isShipping: true, trackingNumber: 'TEST654321', carrier: 'Carrier', status: 'shipped' },
   });

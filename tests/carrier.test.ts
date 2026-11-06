@@ -181,7 +181,6 @@ test('sync17TrackBuyer moves invalid numbers to Misc and skips items 17TRACK is 
   const track = (trackingNumber: string, threadId: string) =>
     reconcilePackage({
       threadId,
-      messageId: `msg-${threadId}`,
       receivedAtIso: '2026-11-01T10:00:00Z',
       shipment: { isShipping: true, trackingNumber, merchant: 'Alza.cz', status: 'shipped' },
     });
@@ -258,14 +257,13 @@ test('format17TrackRemark formats clean labels and enforces 200 character limit'
   assert.strictEqual(r4, '[Store Name] Line1 Line2 Line3');
 });
 
-test('importDbPackagesTo17Track registers, tags remarks, archives delivered, and marks registered in SQLite', async () => {
+test('importDbPackagesTo17Track registers, tags remarks, and archives delivered', async () => {
   process.env.SEVENTEENTRACK_EMAIL = 'user@example.com';
   process.env.SEVENTEENTRACK_PASSWORD = 'password123';
 
   // Seed two packages: one active (shipped), one delivered
   reconcilePackage({
     threadId: 'th-import-1',
-    messageId: 'msg-import-1',
     receivedAtIso: '2026-10-20T10:00:00.000Z',
     shipment: {
       isShipping: true,
@@ -278,7 +276,6 @@ test('importDbPackagesTo17Track registers, tags remarks, archives delivered, and
 
   const pkg2 = reconcilePackage({
     threadId: 'th-import-2',
-    messageId: 'msg-import-2',
     receivedAtIso: '2026-10-21T10:00:00.000Z',
     shipment: {
       isShipping: true,
@@ -354,11 +351,7 @@ test('importDbPackagesTo17Track registers, tags remarks, archives delivered, and
   assert.strictEqual(archiveCalls.length, 1);
   assert.deepStrictEqual(archiveCalls[0].param.TrackInfoIds, ['id-TRACK_DELIVERED_2']);
 
-  // Verify trackerRegistered is 1 in SQLite
-  const allPkgs = getAllPackages();
-  assert.strictEqual(allPkgs.length, 2);
-  assert.strictEqual(allPkgs[0].trackerRegistered, true);
-  assert.strictEqual(allPkgs[1].trackerRegistered, true);
+  assert.strictEqual(getAllPackages().length, 2);
 });
 
 test('syncCarrierStatuses updates active packages from 17TRACK consumer account', async () => {
@@ -368,7 +361,6 @@ test('syncCarrierStatuses updates active packages from 17TRACK consumer account'
   // Insert active package in SQLite
   reconcilePackage({
     threadId: 'pkg-th-1',
-    messageId: 'pkg-msg-1',
     receivedAtIso: '2026-10-20T10:00:00.000Z',
     shipment: {
       isShipping: true,
@@ -414,7 +406,6 @@ test('syncCarrierStatuses updates active packages from 17TRACK consumer account'
   const pkgs = getAllPackages();
   assert.strictEqual(pkgs.length, 1);
   assert.strictEqual(pkgs[0].status, 'out_for_delivery');
-  assert.strictEqual(pkgs[0].statusRank, 3);
   assert.strictEqual(pkgs[0].lastEventText, 'Out for delivery with courier');
   assert.strictEqual(pkgs[0].latestLocation, 'Prague, Czech Republic');
 });
@@ -516,7 +507,6 @@ test('sync labels and archives an earlier handover code instead of applying its 
   for (const [msg, trackingNumber] of [['m1', 'AP00100104770983'], ['m2', 'DR4631417236E']]) {
     reconcilePackage({
       threadId: 'th-ali',
-      messageId: msg,
       receivedAtIso: msg === 'm1' ? '2026-10-28T10:00:00Z' : '2026-10-30T10:00:00Z',
       shipment: { isShipping: true, orderId: '3077428918307671', trackingNumber, merchant: 'AliExpress', itemSummary: 'DualShock board', status: 'shipped' },
     });
@@ -613,11 +603,11 @@ test('regular sync sets the remark on a newly registered code and fixes an outda
   process.env.SEVENTEENTRACK_EMAIL = 'user@test.com';
   process.env.SEVENTEENTRACK_PASSWORD = 'password123';
   reconcilePackage({
-    threadId: 'th-new', messageId: 'm-new', receivedAtIso: '2026-11-01T10:00:00Z',
+    threadId: 'th-new', receivedAtIso: '2026-11-01T10:00:00Z',
     shipment: { isShipping: true, trackingNumber: 'YT2630200704530542', merchant: 'MCHOSE', itemSummary: 'L7 Wireless Mouse', status: 'shipped' },
   });
   reconcilePackage({
-    threadId: 'th-old', messageId: 'm-old', receivedAtIso: '2026-11-01T10:00:00Z',
+    threadId: 'th-old', receivedAtIso: '2026-11-01T10:00:00Z',
     shipment: { isShipping: true, trackingNumber: 'LR296447985NL', merchant: 'AliExpress', itemSummary: 'Baseus 100W charger', status: 'shipped' },
   });
 
@@ -654,9 +644,9 @@ test('regular sync sets the remark on a newly registered code and fixes an outda
 test('regular sync labels an already archived earlier code with "[moved to X]"', async () => {
   process.env.SEVENTEENTRACK_EMAIL = 'user@test.com';
   process.env.SEVENTEENTRACK_PASSWORD = 'password123';
-  for (const [msg, trackingNumber, at] of [['m1', 'AP00100104267837', '2026-10-28T10:00:00Z'], ['m2', 'DR4631417236E', '2026-10-30T10:00:00Z']]) {
+  for (const [trackingNumber, at] of [['AP00100104267837', '2026-10-28T10:00:00Z'], ['DR4631417236E', '2026-10-30T10:00:00Z']]) {
     reconcilePackage({
-      threadId: 'th-ali', messageId: msg, receivedAtIso: at,
+      threadId: 'th-ali', receivedAtIso: at,
       shipment: { isShipping: true, orderId: '3077428918307671', trackingNumber, merchant: 'AliExpress', itemSummary: 'DualShock board', status: 'shipped' },
     });
   }
@@ -678,12 +668,12 @@ test('sync archives "Not found" codes of delivered packages and Misc orders, lea
   process.env.SEVENTEENTRACK_EMAIL = 'user@test.com';
   process.env.SEVENTEENTRACK_PASSWORD = 'password123';
   const isic = reconcilePackage({
-    threadId: 'th-isic', messageId: 'm-isic', receivedAtIso: '2026-10-21T10:00:00Z',
+    threadId: 'th-isic', receivedAtIso: '2026-10-21T10:00:00Z',
     shipment: { isShipping: true, trackingNumber: '5043324665', merchant: 'ISIC (GTS Alive)', itemSummary: 'ISIC card', status: 'shipped' },
   });
   getDb().prepare("UPDATE packages SET status = 'delivered' WHERE id = ?").run(isic.id!); // marked delivered by hand
   const alza = reconcilePackage({
-    threadId: 'th-alza', messageId: 'm-alza', receivedAtIso: '2026-11-01T10:00:00Z',
+    threadId: 'th-alza', receivedAtIso: '2026-11-01T10:00:00Z',
     shipment: { isShipping: true, trackingNumber: '4037864535', merchant: 'Alza.cz', itemSummary: 'LED žárovka', status: 'shipped' },
   });
   getDb().prepare('UPDATE packages SET is_misc = 1 WHERE id = ?').run(alza.id!); // 17TRACK can't track it
@@ -697,7 +687,7 @@ test('sync archives "Not found" codes of delivered packages and Misc orders, lea
 
   // Only an Active, undelivered package keeps the sync talking to 17TRACK
   reconcilePackage({
-    threadId: 'th-yt', messageId: 'm-yt', receivedAtIso: '2026-11-01T10:00:00Z',
+    threadId: 'th-yt', receivedAtIso: '2026-11-01T10:00:00Z',
     shipment: { isShipping: true, trackingNumber: 'YT2630200704530542', merchant: 'MCHOSE', status: 'shipped' },
   });
   await syncCarrierStatuses();
@@ -736,11 +726,11 @@ test('rehydrate restores a "[misc]"-tagged archived code as a Misc order, not a 
 test('Render state: "Set order #" on the orphan AP row merges it into the DR package', async () => {
   // DR row from email (with order + earlier AP code), AP row restored from 17TRACK without an order
   reconcilePackage({
-    threadId: 'th-ali', messageId: 'm1', receivedAtIso: '2026-11-03T11:51:00Z',
+    threadId: 'th-ali', receivedAtIso: '2026-11-03T11:51:00Z',
     shipment: { isShipping: true, orderId: '3077428918307671', trackingNumber: 'AP00100104770983', merchant: 'AliExpress', status: 'shipped' },
   });
   const dr = reconcilePackage({
-    threadId: 'th-ali', messageId: 'm2', receivedAtIso: '2026-11-03T11:51:30Z',
+    threadId: 'th-ali', receivedAtIso: '2026-11-03T11:51:30Z',
     shipment: { isShipping: true, orderId: '3077428918307671', trackingNumber: 'DR4631417236E', merchant: 'AliExpress', status: 'shipped' },
   });
   const apId = insertFromCarrierForTest('AP00100104267837', '2026-11-03T11:38:00Z');
@@ -798,7 +788,7 @@ test('remarks: order number included, bare "[misc]" when nothing else is known, 
   getDb().prepare("UPDATE packages SET status = 'delivered', merchant = 'GTS Alive', item_summary = 'ISIC card', order_id = '118952' WHERE id = ?").run(isic);
   // Keep the sync running
   reconcilePackage({
-    threadId: 'th-yt', messageId: 'm-yt', receivedAtIso: '2026-11-01T10:00:00Z',
+    threadId: 'th-yt', receivedAtIso: '2026-11-01T10:00:00Z',
     shipment: { isShipping: true, trackingNumber: 'YT2630200704530542', merchant: 'MCHOSE', status: 'shipped' },
   });
 
@@ -837,15 +827,15 @@ test('a new code 17TRACK lists as invalid gets a grace period; a Misc code that 
   process.env.SEVENTEENTRACK_EMAIL = 'user@test.com';
   process.env.SEVENTEENTRACK_PASSWORD = 'password123';
   const fresh = reconcilePackage({
-    threadId: 'th-f', messageId: 'm-f', receivedAtIso: '2026-11-03T10:00:00Z',
+    threadId: 'th-f', receivedAtIso: '2026-11-03T10:00:00Z',
     shipment: { isShipping: true, trackingNumber: 'Z1234567890', merchant: 'Alza.cz', status: 'shipped' },
   });
   const old = reconcilePackage({
-    threadId: 'th-o', messageId: 'm-o', receivedAtIso: '2026-10-01T10:00:00Z',
+    threadId: 'th-o', receivedAtIso: '2026-10-01T10:00:00Z',
     shipment: { isShipping: true, trackingNumber: '420722207887', merchant: 'GTS Alive', status: 'shipped' },
   });
   const misc = reconcilePackage({
-    threadId: 'th-m', messageId: 'm-m', receivedAtIso: '2026-10-01T10:00:00Z',
+    threadId: 'th-m', receivedAtIso: '2026-10-01T10:00:00Z',
     shipment: { isShipping: true, trackingNumber: 'RR123456789CZ', merchant: 'Shop', status: 'shipped' },
   });
   getDb().prepare('UPDATE packages SET is_misc = 1 WHERE id = ?').run(misc.id!);
@@ -904,7 +894,6 @@ test('a failed list call reports an error and leaves packages alone instead of m
   process.env.SEVENTEENTRACK_PASSWORD = 'password123';
   reconcilePackage({
     threadId: 'th-fail',
-    messageId: 'm-fail',
     receivedAtIso: '2026-11-01T10:00:00Z',
     shipment: { isShipping: true, trackingNumber: 'YT2630200704530542', merchant: 'MCHOSE', status: 'shipped' },
   });
@@ -941,7 +930,6 @@ test('17TRACK repeating the data we already have counts as no change', async () 
   process.env.SEVENTEENTRACK_PASSWORD = 'password123';
   reconcilePackage({
     threadId: 'th-stale',
-    messageId: 'm-stale',
     receivedAtIso: '2026-11-01T10:00:00Z',
     shipment: { isShipping: true, trackingNumber: 'YT2630200704530542', merchant: 'MCHOSE', status: 'shipped' },
   });
@@ -991,7 +979,7 @@ test('a hand-made Manual order is not promoted back to Active by carrier sync', 
   process.env.SEVENTEENTRACK_EMAIL = 'user@test.com';
   process.env.SEVENTEENTRACK_PASSWORD = 'password123';
   const id = reconcilePackage({
-    threadId: 'th-pin', messageId: 'm-pin', receivedAtIso: '2026-11-01T10:00:00Z',
+    threadId: 'th-pin', receivedAtIso: '2026-11-01T10:00:00Z',
     shipment: { isShipping: true, trackingNumber: 'LR296447985NL', merchant: 'AliExpress', itemSummary: 'Charger', status: 'shipped' },
   }).id;
 
@@ -1010,7 +998,7 @@ test('a hand-made Manual order is not promoted back to Active by carrier sync', 
 
   // Sync's own demotion stays unpinned, so a code becoming trackable can still auto-promote
   const other = reconcilePackage({
-    threadId: 'th-auto', messageId: 'm-auto', receivedAtIso: '2026-11-01T10:00:00Z',
+    threadId: 'th-auto', receivedAtIso: '2026-11-01T10:00:00Z',
     shipment: { isShipping: true, trackingNumber: 'YT2630200704530542', merchant: 'MCHOSE', itemSummary: 'Mouse', status: 'shipped' },
   }).id;
   markMiscByTracking('YT2630200704530542');

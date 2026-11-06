@@ -115,13 +115,12 @@ test('packages table supports package persistence', () => {
   const db = getDb();
   const insertStmt = db.prepare(`
     INSERT INTO packages (
-      thread_id, last_gmail_message_id, tracking_number, carrier, merchant, item_summary, status, updated_at_iso
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      thread_id, tracking_number, carrier, merchant, item_summary, status, updated_at_iso
+    ) VALUES (?, ?, ?, ?, ?, ?, ?)
   `);
 
   insertStmt.run(
     'thread-100',
-    'msg-100',
     '1Z9999999999999999',
     'UPS',
     'Amazon',

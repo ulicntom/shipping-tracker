@@ -1,6 +1,6 @@
 import { getValidAccessToken, fetchUnreadShippingEmails } from '../src/gmail.ts';
 import { trackingUrl as getTrackingUrl } from '../src/views.ts';
-import { extractEmails, shippingQuery } from '../src/pipeline.ts';
+import { extractEmails } from '../src/pipeline.ts';
 import type { ExtractedShipment } from '../src/types.ts';
 import { getDb, getTokens, initDb } from '../src/db.ts';
 import type { ParsedEmail } from '../src/types.ts';
@@ -121,7 +121,7 @@ async function main() {
       console.log('Retrieving valid Gmail OAuth token (refreshing automatically if needed)...');
       const token = await getValidAccessToken(clientId, clientSecret);
       console.log(`Querying live Gmail inbox for shipping emails since ${new Date(oneMonthAgo * 1000).toISOString()}...`);
-      emails = await fetchUnreadShippingEmails(token, oneMonthAgo, { query: shippingQuery(oneMonthAgo) });
+      emails = await fetchUnreadShippingEmails(token, oneMonthAgo);
       isLive = true;
       console.log(`\x1b[32mSuccessfully fetched ${emails.length} live email(s) from Gmail!\x1b[0m\n`);
     } catch (err) {

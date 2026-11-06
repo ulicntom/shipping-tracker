@@ -328,16 +328,14 @@ test('fetchUnreadShippingEmails queries Gmail, skips processed emails, and extra
   };
 
   const afterEpoch = 1793616000;
-  const emails = await fetchUnreadShippingEmails('fake-token', afterEpoch, { autoMark: true });
+  const emails = await fetchUnreadShippingEmails('fake-token', afterEpoch);
 
   // Verify search query URL format
   const listRequest = requestedUrls.find((u) => u.includes('/messages?q='));
   assert.ok(listRequest, 'list request was made');
-  assert.ok(
-    listRequest.includes('q=after%3A1793616000+%28shipped+OR+tracking+OR+dispatched+OR+parcel+OR+delivery%29') ||
-    listRequest.includes('after:1793616000 (shipped OR tracking OR dispatched OR parcel OR delivery)'),
-    'query string formatted correctly'
-  );
+  const query = new URL(listRequest).searchParams.get('q') ?? '';
+  assert.ok(query.startsWith('after:1793616000 (shipped OR tracking OR '), query);
+  assert.ok(query.includes(' OR zásilka OR '), 'Czech keywords are searched too');
 
   // msg-1 was already marked processed, so only msg-2 and msg-3 were fetched
   assert.strictEqual(emails.length, 2);
@@ -352,10 +350,8 @@ test('fetchUnreadShippingEmails queries Gmail, skips processed emails, and extra
   assert.strictEqual(emails[1].sender, 'support@dhl.com');
   assert.ok(emails[1].cleanBody.includes('Waybill: 987654321'), 'used cleaned html when plain text < 100 chars');
   assert.ok(!emails[1].cleanBody.includes('<style>'), 'html cleaned');
-
-  // Verify autoMark marked msg-2 and msg-3 as processed
-  assert.strictEqual(isEmailProcessed('msg-2'), true);
-  assert.strictEqual(isEmailProcessed('msg-3'), true);
+  // Fetching does not mark anything: the pipeline does that once an email is extracted
+  assert.strictEqual(isEmailProcessed('msg-2'), false);
 });
 
 test('extractUrlIdentifiers extracts AliExpress and Uniqlo tracking numbers and order IDs from links', () => {

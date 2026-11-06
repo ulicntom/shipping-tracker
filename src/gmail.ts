@@ -5,7 +5,7 @@ import type {
   OAuthTokens,
   ParsedEmail,
 } from './types.ts';
-import { getTokens, isEmailProcessed, markEmailProcessed, saveTokens } from './db.ts';
+import { getTokens, isEmailProcessed, saveTokens } from './db.ts';
 import { isValidTrackingNumber, isValidOrderId } from './rules.ts';
 
 /**
@@ -255,19 +255,18 @@ export function cleanHtml(html: string): string {
   return text;
 }
 
+const SHIPPING_KEYWORDS = [
+  'shipped', 'tracking', 'dispatched', 'parcel', 'delivery',
+  'zásilka', 'zasilka', 'balík', 'balik', 'odesláno', 'odeslano', 'doručení', 'doruceni', 'přepravě', 'preprave',
+];
+
 /**
- * Searches Gmail for shipping-related emails, skips already processed IDs,
- * fetches detail payloads, extracts clean text, and returns structured ParsedEmail objects.
+ * Searches Gmail for shipping emails (EN + CZ keywords) received after the given epoch second,
+ * skips IDs already in processed_emails, and returns the rest with their text cleaned.
  */
-export async function fetchUnreadShippingEmails(
-  accessToken: string,
-  afterEpochSeconds: number,
-  options?: { autoMark?: boolean; query?: string }
-): Promise<ParsedEmail[]> {
-  const defaultQuery = `after:${afterEpochSeconds} (shipped OR tracking OR dispatched OR parcel OR delivery)`;
-  const query = options?.query ?? defaultQuery;
+export async function fetchUnreadShippingEmails(accessToken: string, afterEpochSeconds: number): Promise<ParsedEmail[]> {
   const listUrl = new URL('https://gmail.googleapis.com/gmail/v1/users/me/messages');
-  listUrl.searchParams.set('q', query);
+  listUrl.searchParams.set('q', `after:${afterEpochSeconds} (${SHIPPING_KEYWORDS.join(' OR ')})`);
 
   const listResponse = await fetch(listUrl.toString(), {
     headers: {
@@ -344,10 +343,6 @@ export async function fetchUnreadShippingEmails(
       }
     } else {
       cleanBody = cleanHtml(htmlText);
-    }
-
-    if (options?.autoMark) {
-      markEmailProcessed(msg.id, receivedAtIso, true);
     }
 
     parsedEmails.push({

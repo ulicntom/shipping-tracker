@@ -8,10 +8,6 @@ import { isValidTrackingNumber } from './rules.ts';
 const LOOKBACK_DAYS = 30;
 /** Syncs an email may go unanswered by Gemini before it is given up on (marked not shipping). */
 const MAX_EXTRACTION_ATTEMPTS = 3;
-const SHIPPING_KEYWORDS = [
-  'shipped', 'tracking', 'dispatched', 'parcel', 'delivery',
-  'zásilka', 'zasilka', 'balík', 'balik', 'odesláno', 'odeslano', 'doručení', 'doruceni', 'přepravě', 'preprave',
-];
 
 export interface SyncResult {
   ingested: number;
@@ -145,11 +141,6 @@ export async function ingestEmails(emails: ParsedEmail[]): Promise<number> {
   return reconciled;
 }
 
-/** Gmail search query for shipping emails received after the given epoch second. */
-export function shippingQuery(afterEpochSeconds: number): string {
-  return `after:${afterEpochSeconds} (${SHIPPING_KEYWORDS.join(' OR ')})`;
-}
-
 let isSyncing = false;
 
 /** Full sync: Gmail → extraction → reconciliation → 17TRACK status refresh. */
@@ -170,7 +161,7 @@ export async function syncPipeline(): Promise<SyncResult> {
   try {
     const token = await getValidAccessToken(clientId, clientSecret);
     const after = Math.floor(Date.now() / 1000) - LOOKBACK_DAYS * 24 * 60 * 60;
-    const emails = await fetchUnreadShippingEmails(token, after, { query: shippingQuery(after) });
+    const emails = await fetchUnreadShippingEmails(token, after);
     console.log(`[SYNC] Found ${emails.length} new unprocessed shipping emails.`);
 
     const reconciled = await ingestEmails(emails);

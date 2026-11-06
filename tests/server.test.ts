@@ -3,8 +3,8 @@ import assert from 'node:assert';
 import vm from 'node:vm';
 import type { AddressInfo } from 'node:net';
 import { createServer } from '../src/server.ts';
-import { trackingUrl } from '../src/views.ts';
-import { initDb, closeDb, reconcilePackage } from '../src/db.ts';
+import { gmailSearchUrl, trackingUrl } from '../src/views.ts';
+import { initDb, closeDb, reconcilePackage, recordPackageEmail } from '../src/db.ts';
 
 // Background work started by requests (e.g. the post-login sync) must never reach real services.
 const realFetch = globalThis.fetch;
@@ -82,6 +82,45 @@ test('GET / renders dashboard with packages', async () => {
   // Every cell carries its column header, which the phone layout shows as a label
   assert.ok(html.includes('<td data-label="Tracking / Reference">'));
   assert.ok(!html.includes('<td>'));
+});
+
+test('each package lists its emails with Gmail links, and offers a Gmail search', async () => {
+  const pkg = reconcilePackage({
+    threadId: 'th-ship',
+    receivedAtIso: '2026-11-02T12:00:00.000Z',
+    shipment: { isShipping: true, trackingNumber: '1Z9999999999999999', orderId: 'ORD-4242', merchant: 'Amazon', status: 'shipped' },
+  });
+  recordPackageEmail(pkg.id!, {
+    gmailMessageId: 'msg-1',
+    threadId: '18c0ffee',
+    subject: 'Shipped <script>alert(1)</script>',
+    sender: 'Amazon <ship@amazon.com>',
+    receivedAtIso: '2026-11-02T12:00:00.000Z',
+    cleanBody: '',
+  });
+  // A package without recorded emails still gets the search
+  reconcilePackage({
+    threadId: 'th-other',
+    receivedAtIso: '2026-11-03T12:00:00.000Z',
+    shipment: { isShipping: true, trackingNumber: '1Z8888888888888888', merchant: 'Alza', status: 'shipped' },
+  });
+
+  const html = await (await fetch(`${baseUrl}/`)).text();
+
+  assert.ok(html.includes('<summary>✉ 1 email</summary>'));
+  assert.ok(html.includes('href="https://mail.google.com/mail/u/0/#all/18c0ffee"'));
+  assert.ok(html.includes('Shipped &lt;script&gt;alert(1)&lt;/script&gt;'));
+  assert.ok(!html.includes('<script>alert(1)'));
+  assert.ok(html.includes(`href="${gmailSearchUrl(['1Z9999999999999999', 'ORD-4242'])}"`));
+  assert.ok(html.includes(`<div class="emails">✉ <a href="${gmailSearchUrl(['1Z8888888888888888'])}"`));
+});
+
+test('the Gmail search looks for every code and the order, quoted', () => {
+  assert.strictEqual(
+    gmailSearchUrl(['AB123', null, 'AB123', 'ORD "7"']),
+    'https://mail.google.com/mail/u/0/#search/' + encodeURIComponent('"AB123" OR "ORD 7"')
+  );
+  assert.strictEqual(gmailSearchUrl([null, '']), null);
 });
 
 test('the dashboard loads its script from /app.js, which is valid JavaScript', async () => {

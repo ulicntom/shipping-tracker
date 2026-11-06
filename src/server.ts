@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import {
   initDb,
   getAllPackages,
+  getPackageEmails,
   setPackageStatus,
   setPackageTrackingNumber,
   setPackageOrderId,
@@ -277,7 +278,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   if (staticFile) return sendStatic(req, res, staticFile);
 
   if (route === 'GET /') {
-    return sendHtml(res, 200, renderDashboardHtml(getAllPackages(), isGmailConnected(), { canSignOut: Boolean(password) }));
+    return sendHtml(res, 200, renderDashboardHtml(getAllPackages(), isGmailConnected(), { canSignOut: Boolean(password), emails: getPackageEmails() }));
   }
 
   if (route === 'GET /api/packages') {

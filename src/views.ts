@@ -1,4 +1,4 @@
-import type { PackageRecord, PackageStatus, TrackingCheckpoint } from './types.ts';
+import type { PackageEmail, PackageRecord, PackageStatus, TrackingCheckpoint } from './types.ts';
 import { displayTz, formatAge, formatShortTime } from './time.ts';
 
 /** Server-rendered dashboard: three package tables plus a small inline client script. */
@@ -7,6 +7,35 @@ import { displayTz, formatAge, formatShortTime } from './time.ts';
 export function trackingUrl(trackingNumber?: string | null): string | null {
   const code = (trackingNumber ?? '').trim();
   return code ? `https://t.17track.net/en#nums=${encodeURIComponent(code)}` : null;
+}
+
+/** Gmail web links; the tracker's Gmail is the browser's default (first) Google account. */
+const GMAIL_URL = 'https://mail.google.com/mail/u/0/';
+
+/** A Gmail search for any of these codes or order IDs, or null when there is nothing to search for. */
+export function gmailSearchUrl(terms: Array<string | null | undefined>): string | null {
+  const unique = [...new Set(terms.map((t) => (t ?? '').trim().replace(/"/g, '')).filter(Boolean))];
+  return unique.length > 0 ? `${GMAIL_URL}#search/${encodeURIComponent(unique.map((t) => `"${t}"`).join(' OR '))}` : null;
+}
+
+/**
+ * Items-cell footer: the emails behind a package, newest first, each opening its Gmail
+ * conversation, plus a Gmail search that also finds emails the app never linked.
+ */
+function renderEmails(emails: PackageEmail[], searchUrl: string | null): string {
+  const search = searchUrl
+    ? `<a href="${escapeHtml(searchUrl)}" target="_blank" rel="noopener noreferrer">Search Gmail ↗</a>`
+    : '';
+  if (emails.length === 0) return search ? `<div class="emails">✉ ${search}</div>` : '';
+  const items = emails
+    .map((e) => {
+      const url = `${GMAIL_URL}#all/${encodeURIComponent(e.threadId)}`;
+      const label = `${formatShortTime(e.receivedAtIso)} · ${e.subject || '(no subject)'}`;
+      return `<li><a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(e.sender)}">${escapeHtml(label)}</a></li>`;
+    })
+    .join('');
+  const count = `${emails.length} email${emails.length === 1 ? '' : 's'}`;
+  return `<details class="emails"><summary>✉ ${count}</summary><ul>${items}${search ? `<li>${search}</li>` : ''}</ul></details>`;
 }
 
 interface Column {
@@ -152,6 +181,8 @@ export function renderLoginHtml(error = ''): string {
 export interface DashboardOptions {
   /** A password is configured, so the header offers "Sign out". */
   canSignOut?: boolean;
+  /** Emails behind each package (by package id), newest first. */
+  emails?: Map<number, PackageEmail[]>;
 }
 
 export function renderDashboardHtml(
@@ -217,7 +248,12 @@ export function renderDashboardHtml(
 
   const statusColumn = (width: string): Column => ({ header: 'Status', width, cell: (p) => statusBadge(p.status) });
   const merchantColumn: Column = { header: 'Merchant', cell: (p) => `<strong>${escapeHtml(p.merchant || 'Unknown')}</strong>` };
-  const itemsColumn = (fallback: string): Column => ({ header: 'Items', cell: (p) => escapeHtml(p.itemSummary || fallback) });
+  const emailsOf = (p: PackageRecord) => options.emails?.get(p.id!) ?? [];
+  const searchTermsOf = (p: PackageRecord) => [p.trackingNumber, ...(p.altTrackingNumbers ?? []), p.orderId];
+  const itemsColumn = (fallback: string): Column => ({
+    header: 'Items',
+    cell: (p) => escapeHtml(p.itemSummary || fallback) + renderEmails(emailsOf(p), gmailSearchUrl(searchTermsOf(p))),
+  });
   const trackingColumn: Column = { header: 'Tracking / Reference', cell: renderTrackingCell };
   const eventColumn: Column = { header: 'Location / Event', cell: renderEventCell };
   const timesColumn: Column = { header: 'Times', width: '165px', cell: timesCell };

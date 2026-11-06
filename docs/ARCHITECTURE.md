@@ -50,9 +50,16 @@ Emails are applied oldest first, so "newest code wins" follows the real order of
 
 `mergeSameOrderPackages` applies the one-order rule to the whole table. The cold start runs it after rebuilding from 17TRACK, where every code arrives as its own row; regular syncs don't need it, because `reconcilePackage` applies the rule to each email.
 
+**Linked codes ("Same parcel as…")**: for a handover the emails can't tie together (the courier's email names no order), the user links the two rows with `linkSameParcel`:
+- **Both rows have codes:** both stay tracked. The row with the chosen main code is the package. It drives the status and takes the order ID, the shop's name and the longer item summary. The other row gets `parent_id` and loses its order ID, so it can't match emails by order or be merged by it. The dashboard shows it as a `↳` line under the package.
+- **Only one row has a code:** the two rows simply merge.
+- **Emails:** an email about a linked code updates the package's details, but its codes and the email record stay on the linked row. Matches by thread that land on a linked row resolve to its package.
+- **Status:** a linked code never changes the package's status. It is archived once the package is delivered.
+- **Unlinking:** `unlinkParcel` makes it a package of its own again.
+
 ## SQLite schema
 
-The file is `TRACKER_DB_PATH` (default `./tracker.sqlite`), opened in WAL mode with mode 0600. `initDb()` creates the tables if they don't exist. There are no migrations: Render starts from an empty database on every deploy.
+The file is `TRACKER_DB_PATH` (default `./tracker.sqlite`), opened in WAL mode with mode 0600. `initDb()` creates the tables if they don't exist. Render starts from an empty database on every deploy, so the only migration is one `ALTER TABLE` that adds `parent_id` to older local databases.
 
 ### `packages`
 
@@ -72,6 +79,11 @@ The file is `TRACKER_DB_PATH` (default `./tracker.sqlite`), opened in WAL mode w
 | `is_misc` | 0/1: Misc/manual order |
 | `misc_pinned` | 0/1: moved to Manual by hand, so carrier sync won't promote it back |
 | `is_hidden` | 0/1: hidden from the dashboard (still synced) |
+| `parent_id` | set on a linked code's row: the package it belongs to ("Same parcel as…") |
+
+### `package_emails`
+
+`package_id`, `gmail_message_id` (together the PK), `thread_id`, `subject`, `sender`, `received_at_iso`. These are the emails that fed each package, shown on the dashboard with Gmail links. A merge hands them to the surviving row. After a redeploy, only the cold start's 30-day re-read comes back.
 
 ### `processed_emails`
 
@@ -98,6 +110,10 @@ When `DASHBOARD_PASSWORD` is set, every route except `/api/health` and `/login` 
 | `POST /api/packages/:id/status` | `{ status }`: Mark Delivered / Revert |
 | `POST /api/packages/:id/tracking` | `{ trackingNumber }`: assign a code, promote Misc to Active |
 | `POST /api/packages/:id/order` | `{ orderId }`: link a package to an order ("Set order #"); rows of that order merge into one |
+| `POST /api/packages/:id/misc` | `{ isMisc }`: move between Active and Manual by hand (pinned) |
+| `POST /api/packages/:id/hidden` | `{ hidden }`: hide from or return to the dashboard |
+| `POST /api/packages/:id/same-parcel` | `{ otherId, mainCode? }`: "Same parcel as…", link two rows into one package |
+| `DELETE /api/packages/:id/same-parcel` | unlink a linked code |
 | `DELETE /api/packages/:id` | delete |
 | `POST /api/sync` | run the sync now |
 | `POST /api/sync-17track` | push packages and remarks to 17TRACK (`importDbPackagesTo17Track`) |

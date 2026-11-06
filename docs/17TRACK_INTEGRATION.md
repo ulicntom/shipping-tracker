@@ -62,11 +62,13 @@ Archived means delivered because this app only archives packages it already cons
 
   A listed number that is an **alternate code** of a package (an earlier code after a handover) never updates it. Instead it gets the remark `[Merchant] Item {order} [moved to <main code>]` and is archived.
 
+  A **linked code** ("Same parcel as…") is the other kind of second code: it keeps being tracked and updates only its own row, never the package's status. Its remark is `[Merchant] Item [part of <main code>]`, with no order ID, and it is archived once the package is delivered. It never moves to Misc.
+
   **Remarks** stay in sync. A newly registered code gets its remark straight away, and any listed main code whose remark differs is rewritten, so the database is the source and hand edits in the 17TRACK app get overwritten. The archived list is read every sync as well (one extra paginated call): archived alternates get the `[moved to X]` label, and archived codes of delivered or Misc packages get their current remark, so a Misc order you later mark delivered loses its `[misc]` tag.
 
   **Codes that need no more tracking are archived**, which frees active slots. This covers the main code of a package that is delivered in the DB (including "Not found" / `FTrackStateType` 0 codes, which never report delivered themselves) and the code of a Misc order once 17TRACK has listed it as invalid for 3 days. A Misc order's remark gets a `[misc]` tag first, so a cold start restores it as a Misc order rather than as a delivered package. Numbers that aren't in the DB are never touched. This pass runs whenever any package has a tracking number, even if nothing is in transit.
 - **Dashboard "17TRACK Sync" / `npm run import:17track`** (`importDbPackagesTo17Track`): registers every tracked package, delivered ones included, sets remarks, and archives delivered ones.
-- **Cold start** (`rehydrateFrom17Track`): on an empty database (e.g. a Render free-tier redeploy), rebuilds packages from the active and archived lists, reading merchant and items back from the remarks. Active items that are invalid come back as Misc orders. Items whose remark ends in `[moved to X]` are re-attached to package X as alternate codes instead of becoming packages of their own. Archived items tagged `[misc]` come back as Misc orders (`ordered`).
+- **Cold start** (`rehydrateFrom17Track`): on an empty database (e.g. a Render free-tier redeploy), rebuilds packages from the active and archived lists, reading merchant and items back from the remarks. Active items that are invalid come back as Misc orders. Items whose remark ends in `[moved to X]` are re-attached to package X as alternate codes instead of becoming packages of their own. Items tagged `[part of X]` are restored as rows and linked under package X again. Archived items tagged `[misc]` come back as Misc orders (`ordered`).
 
 ## Remarks
 
@@ -77,7 +79,7 @@ The remark ("memo" in the 17TRACK app) is the only per-code storage outside the 
 ```
 
 - **Every part is optional.** The order ID is what lets a restored code match its order's emails, and lets the rebuild merge codes of the same order into one package.
-- **Tags:** `[moved to X]` marks an earlier code of package X, and `[misc]` marks a Manual order, which is restored as Manual rather than as a shipment. It is written both on an **archived** Misc order (so it does not come back as delivered) and on a still-**active** code the user moved to Manual by hand (so the restore does not treat a trackable parcel as a shipment). A package with no details at all gets just `[misc]`.
+- **Tags:** `[moved to X]` marks an earlier code of package X, `[part of X]` marks a code linked to package X that is still tracked, and `[misc]` marks a Manual order, which is restored as Manual rather than as a shipment. It is written both on an **archived** Misc order (so it does not come back as delivered) and on a still-**active** code the user moved to Manual by hand (so the restore does not treat a trackable parcel as a shipment). A package with no details at all gets just `[misc]`.
 - **Brackets in a merchant name** become `( )`, and braces are removed from order IDs, because they're the remark's own delimiters. A `#` in an item name is kept as text.
 - **Older remarks** without an order ID (`[Merchant] Item`) and old `[Merchant] Order #123` labels still parse.
 - **Restored codes with no order ID** (e.g. ones archived before this format) can be linked by hand with the dashboard's **Set order #** button, which merges them into the order's package.

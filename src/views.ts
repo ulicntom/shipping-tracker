@@ -179,15 +179,15 @@ export function renderDashboardHtml(
   const formatStatus = (s: string) => {
     switch (s) {
       case 'out_for_delivery':
-        return '<span class="status-out_for_delivery">OUT FOR DELIVERY</span>';
+        return '<span class="status status-out_for_delivery">OUT FOR DELIVERY</span>';
       case 'shipped':
-        return '<span class="status-shipped">SHIPPED</span>';
+        return '<span class="status status-shipped">SHIPPED</span>';
       case 'delivered':
-        return '<span class="status-delivered">DELIVERED</span>';
+        return '<span class="status status-delivered">DELIVERED</span>';
       case 'exception':
-        return '<span class="status-exception">EXCEPTION</span>';
+        return '<span class="status status-exception">EXCEPTION</span>';
       default:
-        return `<span class="status-ordered">${(s || 'ORDERED').toUpperCase()}</span>`;
+        return `<span class="status status-ordered">${(s || 'ORDERED').toUpperCase()}</span>`;
     }
   };
 
@@ -328,13 +328,13 @@ export function renderDashboardHtml(
           </div>
           <div class="header-actions">
             ${isGmailConnected
-              ? '<span class="gmail-ok" style="color: #2e7d32; font-size: 0.85em; font-weight: 600; padding: 4px 8px; background: rgba(46, 125, 50, 0.1); border-radius: 4px;">✔ Gmail Connected</span>'
-              : '<a href="/auth/google" class="action-btn" style="background: #1a73e8; color: white; text-decoration: none; font-weight: 500; font-size: 0.85em; padding: 6px 12px; border-radius: 4px; display: inline-flex; align-items: center;">🔗 Connect Gmail</a>'}
+              ? '<span class="gmail-ok">✔ Gmail Connected</span>'
+              : '<a href="/auth/google" class="action-btn connect-gmail">🔗 Connect Gmail</a>'}
             <button id="install-btn" class="action-btn btn-sec" onclick="installApp(this)" hidden>⤓ Install app</button>
-            <button id="sync-17track-btn" class="action-btn" onclick="trigger17TrackSync(this)" style="font-weight: 500;">↗ 17TRACK<span class="wide-only"> Sync</span></button>
-            <button id="sync-btn" class="action-btn" onclick="triggerSync(this)" style="font-weight: 500;">↻ Sync<span class="wide-only"> Now</span></button>
+            <button id="sync-17track-btn" class="action-btn" onclick="trigger17TrackSync(this)">↗ 17TRACK<span class="wide-only"> Sync</span></button>
+            <button id="sync-btn" class="action-btn" onclick="triggerSync(this)">↻ Sync<span class="wide-only"> Now</span></button>
             ${options.canSignOut
-              ? '<form method="post" action="/logout" id="logout-form" style="margin: 0;"><button type="submit" class="action-btn">Sign out</button></form>'
+              ? '<form method="post" action="/logout" id="logout-form"><button type="submit" class="action-btn">Sign out</button></form>'
               : ''}
           </div>
         </header>
@@ -355,7 +355,7 @@ export function renderDashboardHtml(
 
         <section>
           <h2>Misc / Manual Orders (${misc.length})</h2>
-          <p class="meta-text wide-only" style="margin-top: -6px; margin-bottom: 10px;">Untracked orders, pickup codes, or items unsupported by 17TRACK. Descriptions update from email; status is manual.</p>
+          <p class="meta-text section-note wide-only">Untracked orders, pickup codes, or items unsupported by 17TRACK. Descriptions update from email; status is manual.</p>
           ${renderTable(misc, miscColumns, 'No miscellaneous or untracked orders.')}
         </section>
 

@@ -10,6 +10,8 @@ import {
   insertFromCarrier,
   setPackageMiscManual,
   markMiscByTracking,
+  linkSameParcel,
+  setPackageStatus,
 } from '../src/db.ts';
 import { createServer } from '../src/server.ts';
 import type { AddressInfo } from 'node:net';
@@ -1041,4 +1043,85 @@ test('a pinned Manual order carries the [misc] tag so a cold start restores it a
   assert.strictEqual(restored.isMisc, true, 'a [misc]-tagged active code comes back as a Manual order');
   assert.strictEqual(restored.miscPinned, true, 'and stays pinned, so the next sync does not undo it');
   assert.strictEqual(restored.merchant, 'Alza.cz');
+});
+
+// ---------------------------------------------------------------------------
+// Linked codes ("Same parcel as…"): both stay tracked, the package's main code drives it
+// ---------------------------------------------------------------------------
+
+function linkedHandover(): { order: number; courier: number } {
+  process.env.SEVENTEENTRACK_EMAIL = 'user@test.com';
+  process.env.SEVENTEENTRACK_PASSWORD = 'password123';
+  const order = reconcilePackage({
+    threadId: 'th-order', receivedAtIso: '2026-11-01T10:00:00Z',
+    shipment: { isShipping: true, orderId: 'ALZ-555001', trackingNumber: 'CNEU0012345678', merchant: 'Alza', itemSummary: 'Headphones', status: 'shipped' },
+  }).id!;
+  const courier = reconcilePackage({
+    threadId: 'th-courier', receivedAtIso: '2026-11-04T10:00:00Z',
+    shipment: { isShipping: true, trackingNumber: 'PPL1234567890', merchant: 'PPL', status: 'shipped' },
+  }).id!;
+  linkSameParcel(order, courier, 'PPL1234567890');
+  return { order, courier };
+}
+
+test('a linked code keeps tracking, with a "[part of X]" remark, and its "delivered" never moves the package', async () => {
+  const { order, courier } = linkedHandover();
+  const calls = mock17Track({
+    active: [
+      { FTrackInfoId: 'id-cn', FTrackNo: 'CNEU0012345678', FRemark: '[Alza] Headphones {ALZ-555001}', FTrackStateType: 2, FPackageState: 40 },
+      { FTrackInfoId: 'id-ppl', FTrackNo: 'PPL1234567890', FRemark: '', FTrackStateType: 2, FPackageState: 10 },
+    ],
+    archived: [],
+  });
+
+  await syncCarrierStatuses();
+
+  const remarks = Object.fromEntries(calls.filter((c) => c.method === 'SetTrackRemark').map((c) => [c.param.TrackInfoId, c.param.Remark]));
+  assert.strictEqual(remarks['id-cn'], '[Alza] Headphones [part of PPL1234567890]');
+  assert.strictEqual(remarks['id-ppl'], '[Alza] Headphones {ALZ-555001}');
+  assert.strictEqual(getPackageById(order)!.status, 'delivered', 'the handed-over leg shows its own state');
+  assert.strictEqual(getPackageById(courier)!.status, 'shipped', 'the package follows its main code only');
+});
+
+test('a linked code is archived once its package is delivered', async () => {
+  const { courier } = linkedHandover();
+  setPackageStatus(courier, 'delivered');
+  const calls = mock17Track({
+    active: [{ FTrackInfoId: 'id-cn', FTrackNo: 'CNEU0012345678', FRemark: '[Alza] Headphones [part of PPL1234567890]', FTrackStateType: 2, FPackageState: 10 }],
+    archived: [],
+  });
+
+  await syncCarrierStatuses();
+
+  assert.ok(calls.some((c) => c.method === 'SetTrackArchived' && c.param.TrackInfoIds[0] === 'id-cn'));
+  assert.ok(!calls.some((c) => c.method === 'SetTrackRemark' && c.param.TrackInfoId === 'id-cn'), 'its remark is already right');
+});
+
+test('a cold start links a "[part of X]" code to its package again', async () => {
+  process.env.SEVENTEENTRACK_EMAIL = 'user@test.com';
+  process.env.SEVENTEENTRACK_PASSWORD = 'password123';
+  mock17Track({
+    active: [
+      { FTrackNo: 'CNEU0012345678', FRemark: '[Alza] Headphones [part of PPL1234567890]', FTrackStateType: 2, FPackageState: 10 },
+      { FTrackNo: 'PPL1234567890', FRemark: '[Alza] Headphones {ALZ-555001}', FTrackStateType: 2, FPackageState: 30 },
+    ],
+    archived: [],
+  });
+
+  await rehydrateFrom17Track();
+
+  const all = getAllPackages();
+  const pkg = all.find((p) => p.trackingNumber === 'PPL1234567890')!;
+  const linked = all.find((p) => p.trackingNumber === 'CNEU0012345678')!;
+  assert.strictEqual(all.length, 2);
+  assert.strictEqual(linked.parentId, pkg.id);
+  assert.strictEqual(linked.orderId, null);
+  assert.strictEqual(pkg.orderId, 'ALZ-555001');
+  assert.strictEqual(pkg.status, 'out_for_delivery');
+});
+
+test('a linked code 17TRACK cannot track stays under its package instead of moving to Misc', () => {
+  const { order } = linkedHandover();
+  assert.strictEqual(markMiscByTracking('CNEU0012345678'), false);
+  assert.strictEqual(getPackageById(order)!.isMisc, false);
 });

@@ -6,11 +6,13 @@ import {
   addAlternateTracking,
   setPackageMisc,
   getAllPackages,
+  getPackageById,
   getPackageByAlternateTracking,
   getPackageByTracking,
   getTrackedPackages,
   hasPackageWithTracking,
   insertFromCarrier,
+  linkSameParcel,
   mergeSameOrderPackages,
   markMiscByTracking,
   markMiscPinnedByTracking,
@@ -136,8 +138,9 @@ export function map17TrackStatus(tag: unknown): PackageStatus {
 /**
  * 17TRACK remark ("memo") for a code: `[Merchant] Item {order}`, optionally with a trailing tag.
  * It is the only per-code storage outside our DB, so a cold start reads merchant, item and order
- * back from it (parseRemark). Tags: `[moved to X]` (an earlier code of package X) and `[misc]`
- * (an archived Misc order, restored as Misc instead of delivered). Max 200 chars, single line.
+ * back from it (parseRemark). Tags: `[moved to X]` (an earlier code of package X), `[part of X]`
+ * (a code linked to package X by "Same parcel as…", still tracked) and `[misc]` (an archived Misc
+ * order, restored as Misc instead of delivered). Max 200 chars, single line.
  */
 function buildRemark(
   pkg: { merchant?: string | null; itemSummary?: string | null; orderId?: string | null },
@@ -157,19 +160,31 @@ function buildRemark(
   return (base + orderPart + tagPart).trim();
 }
 
+/**
+ * A linked code's remark: its package's merchant and items (no order, so a cold start can't merge
+ * it by order) and the package's main code, so a cold start links it again.
+ */
+function linkedRemark(pkg: { parentId?: number | null }): string | null {
+  const parent = pkg.parentId ? getPackageById(pkg.parentId) : null;
+  return parent?.trackingNumber ? buildRemark({ merchant: parent.merchant, itemSummary: parent.itemSummary }, `part of ${parent.trackingNumber}`) : null;
+}
+
 export function format17TrackRemark(pkg: {
   merchant?: string | null;
   itemSummary?: string | null;
   orderId?: string | null;
   miscPinned?: boolean | null;
+  parentId?: number | null;
 }): string {
+  const linked = linkedRemark(pkg);
+  if (linked) return linked;
   // A hand-made Manual order keeps the "[misc]" tag, so a cold start restores it as Manual rather
   // than as an Active shipment: the database is wiped on every deploy and remarks are the only
   // per-code state that survives one.
   return buildRemark(pkg, pkg.miscPinned ? 'misc' : undefined);
 }
 
-const REMARK_TAG = /\s*\[(moved to ([A-Za-z0-9]+)|misc)\]\s*$/;
+const REMARK_TAG = /\s*\[(moved to ([A-Za-z0-9]+)|misc|part of ([A-Za-z0-9]+))\]\s*$/;
 
 function formatAlternateRemark(pkg: PackageRecord): string {
   return buildRemark(pkg, `moved to ${pkg.trackingNumber}`);
@@ -177,12 +192,17 @@ function formatAlternateRemark(pkg: PackageRecord): string {
 
 /** Remark for a code archived because its package needs no more tracking. */
 function formatRetiredRemark(pkg: PackageRecord): string {
-  return buildRemark(pkg, pkg.status === 'delivered' ? undefined : 'misc');
+  return linkedRemark(pkg) ?? buildRemark(pkg, pkg.status === 'delivered' ? undefined : 'misc');
 }
 
 /** The main code an archived earlier code points to, from its "[moved to X]" remark. */
 function movedToTracking(remark: unknown): string | null {
   return String(remark || '').match(REMARK_TAG)?.[2] ?? null;
+}
+
+/** The package's main code a linked code belongs to, from its "[part of X]" remark. */
+function partOfTracking(remark: unknown): string | null {
+  return String(remark || '').match(REMARK_TAG)?.[3] ?? null;
 }
 
 function isMiscRemark(remark: unknown): boolean {
@@ -532,6 +552,10 @@ async function registerMissing(cookies: string[], trackingNumbers: string[], lis
   }
 }
 
+function isParentDelivered(pkg: PackageRecord): boolean {
+  return Boolean(pkg.parentId && getPackageById(pkg.parentId)?.status === 'delivered');
+}
+
 /**
  * Handles one item of the active list and returns its status update, if it has one. `requested`
  * holds the main codes of active packages; a Misc order promoted back to Active here joins it.
@@ -560,9 +584,10 @@ async function syncListedItem(
       setPackageMisc(pkg.id!, false);
       requested.add(num);
       console.log(`[17TRACK] ${num} is trackable now: moving back to Active`);
-    } else if (pkg && (pkg.status === 'delivered' || (pkg.isMisc && isConfirmedInvalid(item)))) {
-      // Needs no more tracking (delivered, or a confirmed-untrackable Misc order): free the active
-      // slot. This includes "Not found" codes, which never report delivered themselves.
+    } else if (pkg && (pkg.status === 'delivered' || (pkg.isMisc && isConfirmedInvalid(item)) || isParentDelivered(pkg))) {
+      // Needs no more tracking (delivered, a confirmed-untrackable Misc order, or a linked code of a
+      // delivered package): free the active slot. This includes "Not found" codes, which never
+      // report delivered themselves.
       await retire(cookies, item, formatRetiredRemark(pkg));
       return null;
     }
@@ -770,6 +795,7 @@ export async function rehydrateFrom17Track(): Promise<{ rehydrated: number }> {
 
     let rehydrated = 0;
     const alternates: Array<{ alternate: string; primary: string }> = [];
+    const links: Array<{ linked: string; main: string }> = [];
     for (const { item, archived: isArchived } of [...active, ...archived]) {
       if (!trackNo(item)) continue;
       const movedTo = movedToTracking(item.FRemark);
@@ -777,6 +803,8 @@ export async function rehydrateFrom17Track(): Promise<{ rehydrated: number }> {
         alternates.push({ alternate: trackNo(item), primary: movedTo });
         continue;
       }
+      const partOf = partOfTracking(item.FRemark);
+      if (partOf) links.push({ linked: trackNo(item), main: partOf });
       // "[misc]" means Manual: archived by us as a Misc order (never delivered), or still active
       // because the user moved a perfectly trackable parcel to Manual by hand
       const taggedMisc = isMiscRemark(item.FRemark);
@@ -797,6 +825,11 @@ export async function rehydrateFrom17Track(): Promise<{ rehydrated: number }> {
 
     for (const { alternate, primary } of alternates) {
       addAlternateTracking(primary, alternate);
+    }
+    for (const { linked, main } of links) {
+      const child = getPackageByTracking(linked);
+      const parent = getPackageByTracking(main);
+      if (child && parent) linkSameParcel(parent.id!, child.id!, main);
     }
     // Restored order IDs (from remarks) let rows of the same order merge into one package
     mergeSameOrderPackages();

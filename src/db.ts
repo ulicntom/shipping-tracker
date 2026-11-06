@@ -695,13 +695,17 @@ export function getPackageById(id: number): PackageRecord | null {
   return row ? toRecord(row) : null;
 }
 
-/** Active (non-Misc) packages with a tracking number, optionally including delivered ones. */
+/**
+ * Active (non-Misc) packages with a tracking number, optionally including delivered ones. A linked
+ * code counts as delivered once its package is.
+ */
 export function getTrackedPackages(options: { includeDelivered?: boolean } = {}): PackageRecord[] {
   return queryRows(`
     SELECT * FROM packages
     WHERE is_misc = 0
       AND tracking_number IS NOT NULL AND tracking_number != ''
       ${options.includeDelivered ? '' : "AND status != 'delivered'"}
+      ${options.includeDelivered ? '' : "AND NOT EXISTS (SELECT 1 FROM packages p WHERE p.id = packages.parent_id AND p.status = 'delivered')"}
     ORDER BY id ASC
   `).map(toRecord);
 }
@@ -749,7 +753,8 @@ export function setPackageHidden(id: number, hidden: boolean): boolean {
 /** Moves the package with this tracking number to Misc (e.g. 17TRACK cannot track it). */
 export function markMiscByTracking(trackingNumber: string): boolean {
   const row = findByTracking(trackingNumber);
-  return row ? setPackageMisc(row.id, true) : false;
+  // A linked code lives under its package, whichever table that is in
+  return row && !row.parent_id ? setPackageMisc(row.id, true) : false;
 }
 
 /** Restores a hand-made Manual order (a "[misc]"-tagged code) after a cold start, pin included. */

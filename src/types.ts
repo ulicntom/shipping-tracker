@@ -68,6 +68,8 @@ export interface PackageRecord {
   isHidden?: boolean;
   /** The user put this in Manual by hand, so carrier sync must not promote it back to Active. */
   miscPinned?: boolean;
+  /** A linked code's row ("Same parcel as…"): the id of the package it belongs to. */
+  parentId?: number | null;
 }
 
 export interface CarrierWebhookUpdate {

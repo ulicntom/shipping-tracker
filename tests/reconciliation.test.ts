@@ -10,6 +10,10 @@ import {
   mergeSameOrderPackages,
   getDb,
   insertFromCarrier,
+  linkSameParcel,
+  unlinkParcel,
+  deletePackage,
+  setPackageOrderId,
 } from '../src/db.ts';
 
 beforeEach(() => {
@@ -662,4 +666,142 @@ test('merging an orphan via an email alternate takes status from the code the em
   assert.strictEqual(pkg.trackingNumber, 'DR4631417236E');
   assert.strictEqual(pkg.status, 'shipped', 'the stale code’s "delivered" must not stick');
   assert.strictEqual(getAllPackages().length, 1);
+});
+
+// ---------------------------------------------------------------------------
+// "Same parcel as…": a carrier handover whose courier email names no order
+// ---------------------------------------------------------------------------
+
+/** The order's own row (first leg) and the courier's row (last leg, no order, courier as merchant). */
+function handoverRows() {
+  const order = reconcilePackage({
+    threadId: 'th-order',
+    receivedAtIso: '2026-11-01T10:00:00.000Z',
+    shipment: { isShipping: true, status: 'shipped', orderId: 'ALZ-555001', trackingNumber: 'CNEU0012345678', merchant: 'Alza', itemSummary: 'Headphones' },
+  });
+  const courier = reconcilePackage({
+    threadId: 'th-courier',
+    receivedAtIso: '2026-11-04T10:00:00.000Z',
+    shipment: { isShipping: true, status: 'shipped', trackingNumber: 'PPL1234567890', merchant: 'PPL' },
+  });
+  return { order: order.id!, courier: courier.id! };
+}
+
+test('linking two tracked rows keeps both codes: the main one is the package, the other its linked code', () => {
+  const { order, courier } = handoverRows();
+
+  const pkg = linkSameParcel(order, courier, 'PPL1234567890')!;
+
+  assert.strictEqual(pkg.id, courier);
+  assert.strictEqual(pkg.trackingNumber, 'PPL1234567890');
+  assert.strictEqual(pkg.merchant, 'Alza', "the shop's name wins over the courier's");
+  assert.strictEqual(pkg.orderId, 'ALZ-555001');
+  assert.strictEqual(pkg.itemSummary, 'Headphones');
+  const linked = getPackageById(order)!;
+  assert.strictEqual(linked.parentId, courier);
+  assert.strictEqual(linked.trackingNumber, 'CNEU0012345678', 'the linked code keeps its own code');
+  assert.strictEqual(linked.orderId, null, 'the order belongs to the package now');
+  assert.strictEqual(getAllPackages().length, 2);
+});
+
+test('a link is refused for a main code of neither row, or a row that is already linked', () => {
+  const { order, courier } = handoverRows();
+  assert.strictEqual(linkSameParcel(order, courier, 'NOPE12345'), null);
+  assert.ok(linkSameParcel(order, courier, 'PPL1234567890'));
+  const third = reconcilePackage({
+    threadId: 'th-3',
+    receivedAtIso: '2026-11-05T10:00:00.000Z',
+    shipment: { isShipping: true, status: 'shipped', trackingNumber: 'DPD99887766', merchant: 'DPD' },
+  });
+  assert.strictEqual(linkSameParcel(third.id!, order), null);
+});
+
+test('linking a row without a code merges the two rows into one package', () => {
+  const misc = reconcilePackage({
+    threadId: 'th-order',
+    receivedAtIso: '2026-11-01T10:00:00.000Z',
+    shipment: { isShipping: true, status: 'ordered', orderId: 'ALZ-555001', merchant: 'Alza', itemSummary: 'Headphones' },
+  });
+  getDb().prepare('UPDATE packages SET misc_pinned = 1 WHERE id = ?').run(misc.id!);
+  const courier = reconcilePackage({
+    threadId: 'th-courier',
+    receivedAtIso: '2026-11-04T10:00:00.000Z',
+    shipment: { isShipping: true, status: 'shipped', trackingNumber: 'PPL1234567890', merchant: 'PPL' },
+  });
+
+  const pkg = linkSameParcel(misc.id!, courier.id!)!;
+
+  assert.strictEqual(getAllPackages().length, 1);
+  assert.strictEqual(pkg.trackingNumber, 'PPL1234567890');
+  assert.strictEqual(pkg.merchant, 'Alza');
+  assert.strictEqual(pkg.orderId, 'ALZ-555001');
+  assert.strictEqual(pkg.isMisc, false);
+  assert.strictEqual(pkg.miscPinned, false);
+});
+
+test('unlinking makes the linked code a package of its own again', () => {
+  const { order, courier } = handoverRows();
+  linkSameParcel(order, courier, 'PPL1234567890');
+  assert.ok(unlinkParcel(order));
+  assert.strictEqual(getPackageById(order)!.parentId, null);
+  assert.strictEqual(unlinkParcel(courier), false, 'the package itself is not a linked code');
+});
+
+test("an email about the linked code updates its package but keeps the codes apart", () => {
+  const { order, courier } = handoverRows();
+  linkSameParcel(order, courier, 'PPL1234567890');
+
+  const touched = reconcilePackage({
+    threadId: 'th-order',
+    receivedAtIso: '2026-11-05T10:00:00.000Z',
+    shipment: { isShipping: true, status: 'shipped', orderId: 'ALZ-555001', trackingNumber: 'CNEU0012345678', merchant: 'Alza', itemSummary: 'Wireless headphones, black' },
+  });
+
+  assert.strictEqual(touched.id, order, "the email is recorded on the row whose code it names");
+  assert.strictEqual(getAllPackages().length, 2);
+  const pkg = getPackageById(courier)!;
+  assert.strictEqual(pkg.itemSummary, 'Wireless headphones, black');
+  assert.strictEqual(pkg.trackingNumber, 'PPL1234567890');
+  assert.deepStrictEqual(pkg.altTrackingNumbers, []);
+  assert.strictEqual(getPackageById(order)!.orderId, null);
+});
+
+test('an email naming both codes does not fold a linked code into its package', () => {
+  const { order, courier } = handoverRows();
+  linkSameParcel(order, courier, 'PPL1234567890');
+
+  reconcilePackage({
+    threadId: 'th-courier',
+    receivedAtIso: '2026-11-05T10:00:00.000Z',
+    shipment: { isShipping: true, status: 'shipped', trackingNumber: 'PPL1234567890', altTrackingNumbers: ['CNEU0012345678'], merchant: 'PPL' },
+  });
+
+  assert.strictEqual(getAllPackages().length, 2);
+  assert.strictEqual(getPackageById(order)!.parentId, courier);
+});
+
+test('order merges never swallow a linked code, and setting an order on it sets the package\'s', () => {
+  const { order, courier } = handoverRows();
+  linkSameParcel(order, courier, 'PPL1234567890');
+  insertFromCarrier({ trackingNumber: 'CNEU0012345678X', status: 'shipped' }, { merchant: 'Alza', itemSummary: null, orderId: 'ALZ-555001' });
+
+  mergeSameOrderPackages();
+  assert.strictEqual(getPackageById(order)!.parentId, courier);
+
+  setPackageOrderId(order, 'ALZ-555001');
+  assert.strictEqual(getPackageById(order)!.orderId, null);
+  assert.strictEqual(getPackageById(courier)!.orderId, 'ALZ-555001');
+});
+
+test('merging a package keeps its linked codes, and deleting it frees them', () => {
+  const { order, courier } = handoverRows();
+  linkSameParcel(order, courier, 'PPL1234567890');
+  // A cold-start row of the same order merges into the package; the linked code follows the survivor
+  const restored = insertFromCarrier({ trackingNumber: 'RR998877665CN', status: 'shipped' }, { merchant: 'Alza', itemSummary: null, orderId: 'ALZ-555001' });
+  setPackageOrderId(restored, 'ALZ-555001');
+  const survivor = getAllPackages().find((p) => !p.parentId)!;
+  assert.strictEqual(getPackageById(order)!.parentId, survivor.id);
+
+  deletePackage(survivor.id!);
+  assert.strictEqual(getPackageById(order)!.parentId, null);
 });

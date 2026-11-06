@@ -73,7 +73,8 @@ export function initDb(dbPath: string = process.env.TRACKER_DB_PATH || 'tracker.
       events_json TEXT,
       carrier_checked_at_iso TEXT,
       is_hidden INTEGER NOT NULL DEFAULT 0,
-      misc_pinned INTEGER NOT NULL DEFAULT 0
+      misc_pinned INTEGER NOT NULL DEFAULT 0,
+      parent_id INTEGER
     );
 
     CREATE UNIQUE INDEX IF NOT EXISTS idx_packages_tracking
@@ -97,6 +98,10 @@ export function initDb(dbPath: string = process.env.TRACKER_DB_PATH || 'tracker.
       PRIMARY KEY (package_id, gmail_message_id)
     );
   `);
+  // Databases created before linked parcels lack the column
+  if (!currentDb.prepare("SELECT 1 FROM pragma_table_info('packages') WHERE name = 'parent_id'").get()) {
+    currentDb.exec('ALTER TABLE packages ADD COLUMN parent_id INTEGER');
+  }
 
   return currentDb;
 }
@@ -223,6 +228,8 @@ interface PackageRow {
   carrier_checked_at_iso: string | null;
   is_hidden: number;
   misc_pinned: number;
+  /** Set on a linked code's row: the package it belongs to ("Same parcel as…"). */
+  parent_id: number | null;
 }
 
 type PackageFields = Partial<Omit<PackageRow, 'id'>>;
@@ -264,11 +271,17 @@ function toRecord(row: PackageRow): PackageRecord {
     carrierCheckedAtIso: row.carrier_checked_at_iso,
     isHidden: Boolean(row.is_hidden),
     miscPinned: Boolean(row.misc_pinned),
+    parentId: row.parent_id ?? null,
   };
 }
 
 function getRow(id: number): PackageRow | undefined {
   return getDb().prepare('SELECT * FROM packages WHERE id = ?').get(id) as unknown as PackageRow | undefined;
+}
+
+/** The package a row belongs to: its parent when it is a linked code's row, else itself. */
+function rootOf(row: PackageRow): PackageRow {
+  return (row.parent_id && getRow(row.parent_id)) || row;
 }
 
 function queryRows(sql: string, ...params: SQLInputValue[]): PackageRow[] {
@@ -343,11 +356,13 @@ function findMatch(threadId: string, orderId: string | null, merchant: string | 
   }
   const thread = threadId.trim();
   if (!thread) return undefined;
-  return queryRows('SELECT * FROM packages WHERE thread_id = ? ORDER BY id', thread).find(
+  const byThread = queryRows('SELECT * FROM packages WHERE thread_id = ? ORDER BY id', thread).find(
     (r) =>
       isMerchantCompatible(r.merchant, merchant) &&
       !(orderId && r.order_id && !sameOrderId(r.order_id, orderId))
   );
+  // A linked code's row stands for its package
+  return byThread && rootOf(byThread);
 }
 
 export interface ReconcileInput {
@@ -389,6 +404,20 @@ export function reconcilePackage(input: ReconcileInput): PackageRecord {
 
   if (tracking) {
     const known = findByTracking(tracking);
+    if (known?.parent_id) {
+      // A linked code: the email describes the whole package, but its codes stay with this row
+      const parent = rootOf(known);
+      updateRow(known.id, { ...touched, carrier: known.carrier || carrier });
+      updateRow(parent.id, {
+        ...touched,
+        order_id: mergeOrderId(parent.order_id, orderId),
+        merchant: parent.merchant || merchant,
+        item_summary: longer(parent.item_summary, itemSummary),
+      });
+      absorbOrderSiblings(parent.id, merchant);
+      adoptAlternates(known.id, tracking, shipment.altTrackingNumbers);
+      return toRecord(getRow(known.id)!);
+    }
     if (known) {
       updateRow(known.id, {
         ...touched,
@@ -498,6 +527,11 @@ function compareActivity(a: PackageRow, b: PackageRow): number {
   return 0;
 }
 
+/** The shop's name over a courier's, else the first row's merchant, else any. */
+function preferredMerchant(rows: PackageRow[]): string | null {
+  return rows.map((r) => r.merchant).find((m) => m && !isCourierName(m)) || rows.map((r) => r.merchant).find(Boolean) || null;
+}
+
 /**
  * Merges `dups` into `target` (one parcel seen under several rows) and deletes them.
  * The main tracking code is `preferredPrimary` when given (an email named it as current), otherwise
@@ -526,8 +560,7 @@ function mergeRows(target: PackageRow, dups: PackageRow[], preferredPrimary?: st
     .map((r) => r.status)
     .reduce((a, b) => (STATUS_RANKS[b] > STATUS_RANKS[a] ? b : a));
 
-  let merchant = rows.map((r) => r.merchant).find((m) => m && !isCourierName(m)) ?? target.merchant ?? null;
-  merchant = merchant || rows.map((r) => r.merchant).find(Boolean) || null;
+  const merchant = preferredMerchant(rows);
 
   const orderId = rows
     .map((r) => r.order_id)
@@ -539,8 +572,11 @@ function mergeRows(target: PackageRow, dups: PackageRow[], preferredPrimary?: st
 
   for (const dup of dups) {
     moveEmails(dup.id, target.id);
+    getDb().prepare('UPDATE packages SET parent_id = ? WHERE parent_id = ?').run(target.id, dup.id);
     deletePackage(dup.id);
   }
+  // Merging a package with one of its own linked codes makes that code an ordinary alternate
+  getDb().prepare('UPDATE packages SET parent_id = NULL WHERE parent_id = id').run();
   const merged: PackageFields = {
     tracking_number: primary,
     alt_tracking_numbers: formatAltTracking(codes.filter((c) => c !== primary)),
@@ -582,7 +618,8 @@ function adoptAlternates(id: number, primary: string, alternates: string[] | und
       updateRow(id, { alt_tracking_numbers: formatAltTracking([...parseAltTracking(row.alt_tracking_numbers), alt.trim()]) });
       continue;
     }
-    if (other.id === id) continue;
+    // Already part of this package (one of its linked codes, or the package this code is linked to)
+    if (rootOf(other).id === rootOf(row).id) continue;
     // A code already held by another order's package is not ours, whatever the extractor said
     const conflictingOrder = row.order_id && other.order_id && !sameOrderId(row.order_id, other.order_id);
     if (conflictingOrder || !isMerchantCompatible(other.merchant, row.merchant)) continue;
@@ -628,7 +665,7 @@ export function mergeSameOrderPackages(): number {
   };
 
   const groups: PackageRow[][] = [];
-  for (const r of queryRows('SELECT * FROM packages ORDER BY id')) {
+  for (const r of queryRows('SELECT * FROM packages WHERE parent_id IS NULL ORDER BY id')) {
     if (!isValidOrderId(r.order_id)) continue;
     const group = groups.find((g) => sameOrderId(g[0].order_id, r.order_id));
     if (group) group.push(r);
@@ -750,7 +787,9 @@ export function setPackageTrackingNumber(id: number, trackingNumber: string): bo
  * order, e.g. a code restored from 17TRACK without an order after a cold start.
  */
 export function setPackageOrderId(id: number, orderId: string): PackageRecord | null {
-  if (!isValidOrderId(orderId) || !getRow(id)) return null;
+  const own = getRow(id);
+  if (!isValidOrderId(orderId) || !own) return null;
+  id = rootOf(own).id; // a linked code's order is its package's
   updateRow(id, { order_id: orderId.trim(), updated_at_iso: new Date().toISOString() });
   const row = getRow(id)!;
   const siblings = findByOrderId(row.order_id!).filter((r) => r.id !== id && isMerchantCompatible(r.merchant, row.merchant));
@@ -760,8 +799,51 @@ export function setPackageOrderId(id: number, orderId: string): PackageRecord | 
   return toRecord(getRow(target.id)!);
 }
 
+/**
+ * "Same parcel as…": the user says two rows are one parcel (typically a carrier handover whose
+ * courier email names no order). When both have tracking codes, both keep being tracked: the row
+ * owning `mainCode` (default: the more recently active one) becomes the package and drives its
+ * status, and the other becomes its linked code. When only one has a code, the rows simply merge.
+ * Returns the package, or null when the link is refused.
+ */
+export function linkSameParcel(id: number, otherId: number, mainCode?: string | null): PackageRecord | null {
+  const a = getRow(id);
+  const b = getRow(otherId);
+  if (!a || !b || a.id === b.id || a.parent_id || b.parent_id) return null;
+
+  if (!isValidTrackingNumber(a.tracking_number) || !isValidTrackingNumber(b.tracking_number)) {
+    mergeRows(a, [b]);
+    // A hand-made Manual order that just got its code is a shipment now (like "+ Track")
+    updateRow(a.id, { misc_pinned: 0, updated_at_iso: new Date().toISOString() });
+    return toRecord(getRow(a.id)!);
+  }
+
+  const main = mainCode?.trim().toUpperCase();
+  const owner = main ? [a, b].find((r) => r.tracking_number!.trim().toUpperCase() === main) : undefined;
+  if (main && !owner) return null;
+  const parent = owner ?? [a, b].sort(compareActivity)[1];
+  const child = parent === a ? b : a;
+
+  updateRow(parent.id, {
+    order_id: mergeOrderId(parent.order_id, isValidOrderId(child.order_id) ? child.order_id : null),
+    merchant: preferredMerchant([parent, child]),
+    item_summary: longer(parent.item_summary, child.item_summary),
+    updated_at_iso: new Date().toISOString(),
+  });
+  // Without an order ID the linked row can't match emails by order, or be merged by it
+  updateRow(child.id, { parent_id: parent.id, order_id: null, is_misc: 0, misc_pinned: 0, is_hidden: 0 });
+  getDb().prepare('UPDATE packages SET parent_id = ? WHERE parent_id = ?').run(parent.id, child.id);
+  return toRecord(getRow(parent.id)!);
+}
+
+/** Undoes "Same parcel as…": the linked code's row becomes a package of its own again. */
+export function unlinkParcel(id: number): boolean {
+  return getDb().prepare('UPDATE packages SET parent_id = NULL WHERE id = ? AND parent_id IS NOT NULL').run(id).changes > 0;
+}
+
 export function deletePackage(id: number): boolean {
   getDb().prepare('DELETE FROM package_emails WHERE package_id = ?').run(id);
+  getDb().prepare('UPDATE packages SET parent_id = NULL WHERE parent_id = ?').run(id); // its linked codes stand alone again
   return getDb().prepare('DELETE FROM packages WHERE id = ?').run(id).changes > 0;
 }
 

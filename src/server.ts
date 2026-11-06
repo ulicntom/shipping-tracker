@@ -5,12 +5,15 @@ import { fileURLToPath } from 'node:url';
 import {
   initDb,
   getAllPackages,
+  getPackageById,
   getPackageEmails,
   setPackageStatus,
   setPackageTrackingNumber,
   setPackageOrderId,
   setPackageMiscManual,
   setPackageHidden,
+  linkSameParcel,
+  unlinkParcel,
   deletePackage,
   getTokens,
 } from './db.ts';
@@ -285,7 +288,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     return sendJson(res, 200, getAllPackages());
   }
 
-  const pkgMatch = url.pathname.match(/^\/api\/packages\/([0-9]+)(?:\/(status|tracking|order|misc|hidden))?$/);
+  const pkgMatch = url.pathname.match(/^\/api\/packages\/([0-9]+)(?:\/(status|tracking|order|misc|hidden|same-parcel))?$/);
   if (pkgMatch) {
     const id = Number(pkgMatch[1]);
     const action = pkgMatch[2];
@@ -333,6 +336,22 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       return setPackageHidden(id, Boolean(hidden))
         ? sendJson(res, 200, { success: true, id, hidden: Boolean(hidden) })
         : sendJson(res, 404, { error: 'Package not found' });
+    }
+
+    // "Same parcel as…": link two rows into one package (both codes keep tracking), or undo it
+    if (req.method === 'POST' && action === 'same-parcel') {
+      const { otherId, mainCode } = await readJson<{ otherId: number; mainCode?: string }>(req);
+      if (typeof otherId !== 'number' || !Number.isInteger(otherId)) return sendJson(res, 400, { error: 'otherId is required' });
+      if (!getPackageById(id) || !getPackageById(otherId)) return sendJson(res, 404, { error: 'Package not found' });
+      const pkg = linkSameParcel(id, otherId, mainCode);
+      return pkg
+        ? sendJson(res, 200, { success: true, package: pkg })
+        : sendJson(res, 400, { error: 'These two rows cannot be linked (one is already linked, or the main code belongs to neither)' });
+    }
+    if (req.method === 'DELETE' && action === 'same-parcel') {
+      return unlinkParcel(id)
+        ? sendJson(res, 200, { success: true, id })
+        : sendJson(res, 404, { error: 'No linked code with this id' });
     }
 
     if (req.method === 'DELETE' && !action) {

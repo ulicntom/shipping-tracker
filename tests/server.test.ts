@@ -123,6 +123,26 @@ test('the Gmail search looks for every code and the order, quoted', () => {
   assert.strictEqual(gmailSearchUrl([null, '']), null);
 });
 
+test('POST/DELETE /api/packages/:id/same-parcel link two rows and undo it', async () => {
+  const ship = (threadId: string, trackingNumber: string, merchant: string) =>
+    reconcilePackage({ threadId, receivedAtIso: '2026-11-02T12:00:00.000Z', shipment: { isShipping: true, trackingNumber, merchant, status: 'shipped' } }).id!;
+  const order = ship('th-a', 'CNEU0012345678', 'Alza');
+  const courier = ship('th-b', 'PPL1234567890', 'PPL');
+  const post = (id: number, body: unknown) =>
+    fetch(`${baseUrl}/api/packages/${id}/same-parcel`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+
+  assert.strictEqual((await post(order, {})).status, 400);
+  assert.strictEqual((await post(order, { otherId: 999 })).status, 404);
+  assert.strictEqual((await post(order, { otherId: courier, mainCode: 'NOPE12345' })).status, 400);
+
+  const linked = await post(order, { otherId: courier, mainCode: 'PPL1234567890' });
+  assert.strictEqual(linked.status, 200);
+  assert.strictEqual((await linked.json()).package.id, courier);
+
+  assert.strictEqual((await fetch(`${baseUrl}/api/packages/${order}/same-parcel`, { method: 'DELETE' })).status, 200);
+  assert.strictEqual((await fetch(`${baseUrl}/api/packages/${order}/same-parcel`, { method: 'DELETE' })).status, 404);
+});
+
 test('the dashboard loads its script from /app.js, which is valid JavaScript', async () => {
   const html = await (await fetch(`${baseUrl}/`)).text();
   assert.ok(html.includes('<script src="/app.js" defer></script>'));

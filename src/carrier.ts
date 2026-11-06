@@ -511,18 +511,8 @@ async function labelArchivedAlternates(cookies: string[]): Promise<void> {
   }
 }
 
-/**
- * Registers any missing tracking numbers, returns status updates for everything in the active list,
- * and archives delivered items so the free account stays under its slot limit.
- * Numbers 17TRACK refuses to add, or lists as invalid, are moved to Misc. Items still being searched
- * produce no update, so a package keeps its current status until 17TRACK has a result.
- */
-export async function sync17TrackBuyer(trackingNumbers: string[]): Promise<CarrierWebhookUpdate[]> {
-  const cookies = await ensureSession();
-  const items = await listTracks(cookies, false);
-  const listed = new Set(items.map(trackNo));
-  const requested = new Set(trackingNumbers);
-
+/** Adds the codes the account doesn't list yet. A code 17TRACK refuses moves its package to Misc. */
+async function registerMissing(cookies: string[], trackingNumbers: string[], listed: Set<string>): Promise<void> {
   for (const num of trackingNumbers) {
     if (listed.has(num)) continue;
     try {
@@ -540,25 +530,33 @@ export async function sync17TrackBuyer(trackingNumbers: string[]): Promise<Carri
       console.warn(`[17TRACK] Could not add ${num}:`, err instanceof Error ? err.message : String(err));
     }
   }
+}
 
-  const updates: CarrierWebhookUpdate[] = [];
-  for (const item of items) {
-    const num = trackNo(item);
-    if (!num) continue;
+/**
+ * Handles one item of the active list and returns its status update, if it has one. `requested`
+ * holds the main codes of active packages; a Misc order promoted back to Active here joins it.
+ */
+async function syncListedItem(
+  cookies: string[],
+  item: TrackItem,
+  requested: Set<string>
+): Promise<CarrierWebhookUpdate | null> {
+  const num = trackNo(item);
+  if (!num) return null;
+  const state = trackState(item);
 
+  if (!requested.has(num)) {
     // An earlier code of a package (e.g. the export leg after a handover): label it with the live
     // code so a cold-start rehydration can re-link it, then archive it so it stops reporting status
-    const owner = requested.has(num) ? null : getPackageByAlternateTracking(num);
+    const owner = getPackageByAlternateTracking(num);
     if (owner) {
       await retire(cookies, item, formatAlternateRemark(owner));
-      continue;
+      return null;
     }
 
-    const state = trackState(item);
-    const pkg = requested.has(num) ? null : getPackageByTracking(num);
-
-    // A Misc order whose code 17TRACK can track after all (e.g. the carrier scanned it): back to Active
+    const pkg = getPackageByTracking(num);
     if (pkg?.isMisc && !pkg.miscPinned && pkg.status !== 'delivered' && state === 'tracked') {
+      // A Misc order whose code 17TRACK can track after all (e.g. the carrier scanned it)
       setPackageMisc(pkg.id!, false);
       requested.add(num);
       console.log(`[17TRACK] ${num} is trackable now: moving back to Active`);
@@ -566,24 +564,45 @@ export async function sync17TrackBuyer(trackingNumbers: string[]): Promise<Carri
       // Needs no more tracking (delivered, or a confirmed-untrackable Misc order): free the active
       // slot. This includes "Not found" codes, which never report delivered themselves.
       await retire(cookies, item, formatRetiredRemark(pkg));
-      continue;
+      return null;
     }
+  }
 
-    if (state === 'invalid') {
-      // Only a package's primary number moves it, and only once 17TRACK has had time to find it
-      if (requested.has(num) && isConfirmedInvalid(item) && markMiscByTracking(num)) {
-        console.warn(`[17TRACK] 17TRACK still cannot track ${num} (invalid, carrier not detected): moving to Misc`);
-      }
-      continue;
+  if (state === 'invalid') {
+    // Only a package's main code moves it, and only once 17TRACK has had time to find it
+    if (requested.has(num) && isConfirmedInvalid(item) && markMiscByTracking(num)) {
+      console.warn(`[17TRACK] 17TRACK still cannot track ${num} (invalid, carrier not detected): moving to Misc`);
     }
-    if (requested.has(num)) {
-      const pkg = getPackageByTracking(num);
-      if (pkg) await syncRemark(cookies, trackInfoId(item), item.FRemark, format17TrackRemark(pkg));
-    }
-    if (state === 'searching') continue;
-    const update = parseTrackItem(item);
-    updates.push(update);
-    if (update.status === 'delivered') await archiveQuietly(cookies, item);
+    return null;
+  }
+
+  if (requested.has(num)) {
+    const pkg = getPackageByTracking(num);
+    if (pkg) await syncRemark(cookies, trackInfoId(item), item.FRemark, format17TrackRemark(pkg));
+  }
+  if (state === 'searching') return null;
+
+  const update = parseTrackItem(item);
+  if (update.status === 'delivered') await archiveQuietly(cookies, item);
+  return update;
+}
+
+/**
+ * Registers any missing tracking numbers, returns status updates for everything in the active list,
+ * and archives delivered items so the free account stays under its slot limit.
+ * Numbers 17TRACK refuses to add, or lists as invalid, are moved to Misc. Items still being searched
+ * produce no update, so a package keeps its current status until 17TRACK has a result.
+ */
+export async function sync17TrackBuyer(trackingNumbers: string[]): Promise<CarrierWebhookUpdate[]> {
+  const cookies = await ensureSession();
+  const items = await listTracks(cookies, false);
+  await registerMissing(cookies, trackingNumbers, new Set(items.map(trackNo)));
+
+  const requested = new Set(trackingNumbers);
+  const updates: CarrierWebhookUpdate[] = [];
+  for (const item of items) {
+    const update = await syncListedItem(cookies, item, requested);
+    if (update) updates.push(update);
   }
 
   try {

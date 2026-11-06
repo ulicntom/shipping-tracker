@@ -11,7 +11,7 @@
     "auth": "node --experimental-strip-types --dns-result-order=ipv4first --env-file-if-exists=.env src/auth-cli.ts",
     "test": "node --experimental-strip-types --env-file-if-exists=.env --test tests/**/*.test.ts",
     "typecheck": "tsc --noEmit",
-    "build": "npm install && tsc -p tsconfig.build.json",
+    "build": "npm install && tsc --noEmit",
     "extract:month": "node --experimental-strip-types --dns-result-order=ipv4first --env-file-if-exists=.env scripts/fetch-emails.ts 30",
     "revert": "node --experimental-strip-types --env-file-if-exists=.env -e 'import { initDb, setPackageStatus } from \"./src/db.ts\"; initDb(); const id = Number(process.argv[1]); if (!id) { console.log(\"Usage: npm run revert <package-id> [status]\"); process.exit(1); } const status = process.argv[2] || \"shipped\"; const ok = setPackageStatus(id, status); console.log(ok ? `\\x1b[32m✔ Package #${id} reverted to ${status}\\x1b[0m` : `\\x1b[31m❌ Package #${id} not found\\x1b[0m`);'",
     "dedupe": "node --experimental-strip-types --env-file-if-exists=.env -e 'import { initDb, deduplicateExistingPackages } from \"./src/db.ts\"; initDb(); console.log(deduplicateExistingPackages());'",

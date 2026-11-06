@@ -14,7 +14,7 @@ import {
   extractUrlIdentifiers,
   extractMimeBodies,
   getValidAccessToken,
-  fetchUnreadShippingEmails,
+  fetchNewShippingEmails,
 } from '../src/gmail.ts';
 import type { GmailMessagePart, GmailMessageResponse } from '../src/gmail.ts';
 
@@ -238,7 +238,7 @@ test('getValidAccessToken auto-bootstraps from process.env.GMAIL_REFRESH_TOKEN w
   }
 });
 
-test('fetchUnreadShippingEmails queries Gmail, skips processed emails, and extracts content', async () => {
+test('fetchNewShippingEmails queries Gmail, skips processed emails, and extracts content', async () => {
   // Mark msg-1 as already processed
   markEmailProcessed('msg-1', new Date().toISOString(), true);
 
@@ -332,7 +332,7 @@ test('fetchUnreadShippingEmails queries Gmail, skips processed emails, and extra
   };
 
   const afterEpoch = 1793616000;
-  const emails = await fetchUnreadShippingEmails('fake-token', afterEpoch);
+  const emails = await fetchNewShippingEmails('fake-token', afterEpoch);
 
   // Verify search query URL format
   const listRequest = requestedUrls.find((u) => u.includes('/messages?q='));

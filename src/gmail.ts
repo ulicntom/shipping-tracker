@@ -237,7 +237,7 @@ const SHIPPING_KEYWORDS = [
  * Searches Gmail for shipping emails (EN + CZ keywords) received after the given epoch second,
  * skips IDs already in processed_emails, and returns the rest with their text cleaned.
  */
-export async function fetchUnreadShippingEmails(accessToken: string, afterEpochSeconds: number): Promise<ParsedEmail[]> {
+export async function fetchNewShippingEmails(accessToken: string, afterEpochSeconds: number): Promise<ParsedEmail[]> {
   const listUrl = new URL(GMAIL_MESSAGES_URL);
   listUrl.searchParams.set('q', `after:${afterEpochSeconds} (${SHIPPING_KEYWORDS.join(' OR ')})`);
   const { messages = [] } = await gmailGet<{ messages?: Array<{ id: string }> }>(listUrl, accessToken, 'query Gmail messages');

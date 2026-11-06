@@ -4,7 +4,7 @@
  * nothing processed, so it can be re-run after changing the prompt.
  */
 import { initDb } from '../src/db.ts';
-import { getValidAccessToken, fetchUnreadShippingEmails } from '../src/gmail.ts';
+import { getValidAccessToken, fetchNewShippingEmails } from '../src/gmail.ts';
 import { extractEmails } from '../src/pipeline.ts';
 
 const days = Number(process.argv[2]) || 30;
@@ -17,7 +17,7 @@ if (!clientId || !clientSecret || !process.env.GEMINI_API_KEY) {
 
 initDb();
 const after = Math.floor(Date.now() / 1000) - days * 24 * 60 * 60;
-const emails = await fetchUnreadShippingEmails(await getValidAccessToken(clientId, clientSecret), after);
+const emails = await fetchNewShippingEmails(await getValidAccessToken(clientId, clientSecret), after);
 if (emails.length === 0) {
   console.log(`No unprocessed shipping emails in the last ${days} days (processed ones are skipped).`);
   process.exit(0);

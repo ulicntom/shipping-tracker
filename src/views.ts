@@ -1,4 +1,4 @@
-import type { PackageRecord, TrackingCheckpoint } from './types.ts';
+import type { PackageRecord, PackageStatus, TrackingCheckpoint } from './types.ts';
 import { displayTz, formatAge, formatShortTime } from './time.ts';
 
 /** Server-rendered dashboard: three package tables plus a small inline client script. */
@@ -85,14 +85,11 @@ export function renderEventCell(pkg: PackageRecord): string {
   const location = (pkg.latestLocation ?? '').trim();
 
   let checkpoints: TrackingCheckpoint[] = [];
-  const eventsRaw = pkg.eventsJson;
-  if (eventsRaw) {
-    try {
-      const parsed = typeof eventsRaw === 'string' ? JSON.parse(eventsRaw) : eventsRaw;
-      if (Array.isArray(parsed)) checkpoints = parsed;
-    } catch {
-      checkpoints = [];
-    }
+  try {
+    const parsed = JSON.parse(pkg.eventsJson || '[]');
+    if (Array.isArray(parsed)) checkpoints = parsed;
+  } catch {
+    // Malformed history: show the latest event only
   }
 
   if (!eventText && !location && checkpoints.length === 0) {
@@ -100,12 +97,8 @@ export function renderEventCell(pkg: PackageRecord): string {
   }
 
   const headline = eventText || location;
-  const metaParts: string[] = [];
-  if (eventText && location && location.toLowerCase() !== eventText.toLowerCase()) {
-    metaParts.push(escapeHtml(location));
-  }
-  const metaHtml =
-    metaParts.length > 0 ? `<div class="event-meta">${metaParts.join(' &middot; ')}</div>` : '';
+  const showLocation = eventText && location && location.toLowerCase() !== eventText.toLowerCase();
+  const metaHtml = showLocation ? `<div class="event-meta">${escapeHtml(location)}</div>` : '';
 
   if (checkpoints.length > 1) {
     const listItems = checkpoints
@@ -176,20 +169,7 @@ export function renderDashboardHtml(
   const misc = visible.filter((p) => p.status !== 'delivered' && p.isMisc);
   const delivered = visible.filter((p) => p.status === 'delivered');
 
-  const formatStatus = (s: string) => {
-    switch (s) {
-      case 'out_for_delivery':
-        return '<span class="status status-out_for_delivery">OUT FOR DELIVERY</span>';
-      case 'shipped':
-        return '<span class="status status-shipped">SHIPPED</span>';
-      case 'delivered':
-        return '<span class="status status-delivered">DELIVERED</span>';
-      case 'exception':
-        return '<span class="status status-exception">EXCEPTION</span>';
-      default:
-        return `<span class="status status-ordered">${(s || 'ORDERED').toUpperCase()}</span>`;
-    }
-  };
+  const statusBadge = (s: PackageStatus) => `<span class="status status-${s}">${s.replace(/_/g, ' ').toUpperCase()}</span>`;
 
   // For Misc orders there is no carrier data at all: updated_at_iso is the email (or a manual edit)
   const updatedCell = (pkg: PackageRecord) =>
@@ -208,45 +188,48 @@ export function renderDashboardHtml(
   const emailTouch = (pkg: PackageRecord) =>
     pkg.updatedAtIso && pkg.updatedAtIso > (pkg.lastEventTimeIso ?? '') ? pkg.updatedAtIso : null;
 
-  const timesCell = (pkg: PackageRecord) => {
-    const lines: string[] = [];
+  const eventLine = (pkg: PackageRecord) => {
     const event = formatShortTime(pkg.lastEventTimeIso);
-    if (event) lines.push(timeLine('event', event, "When the carrier's latest event happened"));
+    return event ? timeLine('event', event, "When the carrier's latest event happened") : '';
+  };
+
+  const timesCell = (pkg: PackageRecord) => {
     const checked = pkg.carrierCheckedAtIso;
-    lines.push(
-      checked
-        ? timeLine('checked', formatAge(checked), `17TRACK last queried the carrier at ${formatShortTime(checked)}`)
-        : timeLine('checked', 'not yet', 'Filled in on the next 17TRACK sync', true)
-    );
     const touched = emailTouch(pkg);
-    if (touched) {
-      lines.push(timeLine('email', formatShortTime(touched), 'Last email or manual edit that touched this row'));
-    }
-    return `<div class="times-cell">${lines.join('')}</div>`;
+    return (
+      `<div class="times-cell">${eventLine(pkg)}` +
+      (checked
+        ? timeLine('checked', formatAge(checked), `17TRACK last queried the carrier at ${formatShortTime(checked)}`)
+        : timeLine('checked', 'not yet', 'Filled in on the next 17TRACK sync', true)) +
+      (touched ? timeLine('email', formatShortTime(touched), 'Last email or manual edit that touched this row') : '') +
+      `</div>`
+    );
   };
 
   /** Delivered codes are archived at 17TRACK and never queried again, so "checked" is meaningless. */
-  const deliveredTimesCell = (pkg: PackageRecord) => {
-    const lines: string[] = [];
-    const event = formatShortTime(pkg.lastEventTimeIso);
-    if (event) lines.push(timeLine('event', event, "When the carrier's latest event happened"));
-    if (pkg.updatedAtIso) {
-      lines.push(timeLine('updated', formatShortTime(pkg.updatedAtIso), 'When this row last changed'));
-    }
-    return `<div class="times-cell">${lines.join('')}</div>`;
-  };
+  const deliveredTimesCell = (pkg: PackageRecord) =>
+    `<div class="times-cell">${eventLine(pkg)}` +
+    (pkg.updatedAtIso ? timeLine('updated', formatShortTime(pkg.updatedAtIso), 'When this row last changed') : '') +
+    `</div>`;
   const button = (pkg: PackageRecord, label: string, handler: string, cls = '', title = '') =>
     `<button class="action-btn ${cls}" data-id="${pkg.id}" data-name="${escapeHtml(pkg.merchant || 'Package')}" ` +
     `data-tracking="${escapeHtml(pkg.trackingNumber || '')}" onclick="${handler}(this)"${title ? ` title="${title}"` : ''}>${label}</button>`;
 
+  const statusColumn = (width: string): Column => ({ header: 'Status', width, cell: (p) => statusBadge(p.status) });
+  const merchantColumn: Column = { header: 'Merchant', cell: (p) => `<strong>${escapeHtml(p.merchant || 'Unknown')}</strong>` };
+  const itemsColumn = (fallback: string): Column => ({ header: 'Items', cell: (p) => escapeHtml(p.itemSummary || fallback) });
+  const trackingColumn: Column = { header: 'Tracking / Reference', cell: renderTrackingCell };
+  const eventColumn: Column = { header: 'Location / Event', cell: renderEventCell };
+  const timesColumn: Column = { header: 'Times', width: '165px', cell: timesCell };
+
   const trackedColumns: Column[] = [
-    { header: 'Status', width: '130px', cell: (p) => formatStatus(p.status) },
-    { header: 'Merchant', cell: (p) => `<strong>${escapeHtml(p.merchant || 'Unknown')}</strong>` },
-    { header: 'Items', cell: (p) => escapeHtml(p.itemSummary || 'Package Shipment') },
+    statusColumn('130px'),
+    merchantColumn,
+    itemsColumn('Package Shipment'),
     { header: 'Carrier', cell: (p) => (p.carrier ? escapeHtml(p.carrier) : '<span class="meta-text">—</span>') },
-    { header: 'Tracking / Reference', cell: renderTrackingCell },
-    { header: 'Location / Event', cell: renderEventCell },
-    { header: 'Times', width: '165px', cell: timesCell },
+    trackingColumn,
+    eventColumn,
+    timesColumn,
     {
       header: 'Actions',
       width: '100px',
@@ -262,21 +245,34 @@ export function renderDashboardHtml(
 
   // A delivered package is archived at 17TRACK and never queried again, so "Last checked" would
   // read "not yet known" forever. Show when the row last changed instead.
-  const deliveredColumns: Column[] = trackedColumns.map((col) =>
-    col.header === 'Times' ? { ...col, cell: deliveredTimesCell } : col
-  );
+  const deliveredColumns = trackedColumns.map((c) => (c === timesColumn ? { ...c, cell: deliveredTimesCell } : c));
+
+  // Hidden rows show what they are and can be brought back, nothing more
+  const hiddenColumns: Column[] = [
+    statusColumn('120px'),
+    merchantColumn,
+    itemsColumn('Package Shipment'),
+    trackingColumn,
+    eventColumn,
+    timesColumn,
+    {
+      header: 'Actions',
+      width: '100px',
+      cell: (p) => `<div class="actions">${button(p, '↺ Unhide', 'unhideRow', 'btn-sec', 'Show on the dashboard again')}</div>`,
+    },
+  ];
 
   const miscColumns: Column[] = [
-    { header: 'Status', width: '120px', cell: (p) => formatStatus(p.status) },
-    { header: 'Merchant', cell: (p) => `<strong>${escapeHtml(p.merchant || 'Unknown')}</strong>` },
-    { header: 'Items', cell: (p) => escapeHtml(p.itemSummary || 'Order') },
+    statusColumn('120px'),
+    merchantColumn,
+    itemsColumn('Order'),
     {
       header: 'Description / Email Update',
       cell: (p) => `<div class="event-headline misc-note">${escapeHtml(p.lastEventText || p.itemSummary || '—')}</div>`,
     },
     // A package moved to Manual by hand still has its tracking number: render it the same way as
     // an active row (link, alternates, order ID) instead of collapsing the row to its order ID
-    { header: 'Tracking / Reference', cell: renderTrackingCell },
+    trackingColumn,
     { header: 'Email update', width: '130px', cell: updatedCell },
     {
       header: 'Actions',
@@ -370,23 +366,7 @@ export function renderDashboardHtml(
           <details class="hidden-box">
             <summary>Hidden (${hidden.length})</summary>
             <p class="meta-text">Still synced and still in the database, just kept off the tables above.</p>
-            ${renderTable(
-              hidden,
-              [
-                { header: 'Status', width: '120px', cell: (p) => formatStatus(p.status) },
-                { header: 'Merchant', cell: (p) => `<strong>${escapeHtml(p.merchant || 'Unknown')}</strong>` },
-                { header: 'Items', cell: (p) => escapeHtml(p.itemSummary || 'Package Shipment') },
-                { header: 'Tracking / Reference', cell: renderTrackingCell },
-                { header: 'Location / Event', cell: renderEventCell },
-                { header: 'Times', width: '165px', cell: timesCell },
-                {
-                  header: 'Actions',
-                  width: '100px',
-                  cell: (p) => `<div class="actions">${button(p, '↺ Unhide', 'unhideRow', 'btn-sec', 'Show on the dashboard again')}</div>`,
-                },
-              ],
-              'Nothing hidden.'
-            )}
+            ${renderTable(hidden, hiddenColumns, 'Nothing hidden.')}
           </details>
         </section>`
             : ''

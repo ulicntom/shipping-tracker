@@ -87,16 +87,10 @@ export interface UrlIdentifierPair {
 }
 
 /**
- * Order IDs and tracking numbers found in link URLs (e.g. AliExpress, Arvato/Uniqlo), plus how
- * they pair up link by link.
+ * Order IDs and tracking numbers found in link URLs (e.g. AliExpress, Arvato/Uniqlo), one entry
+ * per distinct link, so a code stays paired with the order its link named.
  */
-export function extractUrlIdentifiers(html: string): {
-  orderIds: string[];
-  trackingNumbers: string[];
-  pairs: UrlIdentifierPair[];
-} {
-  const orderIds = new Set<string>();
-  const trackingNumbers = new Set<string>();
+export function extractUrlIdentifiers(html: string): UrlIdentifierPair[] {
   const pairs: UrlIdentifierPair[] = [];
 
   /** One link's IDs; a "tracking number" equal to the order ID is the order ID. */
@@ -104,8 +98,6 @@ export function extractUrlIdentifiers(html: string): {
     const orderId = isValidOrderId(rawOrderId) ? rawOrderId : undefined;
     const trackingNumber = isValidTrackingNumber(rawTracking) && rawTracking !== orderId ? rawTracking : undefined;
     if (!orderId && !trackingNumber) return;
-    if (orderId) orderIds.add(orderId);
-    if (trackingNumber) trackingNumbers.add(trackingNumber);
     if (!pairs.some((p) => p.orderId === orderId && p.trackingNumber === trackingNumber)) pairs.push({ orderId, trackingNumber });
   };
 
@@ -126,7 +118,7 @@ export function extractUrlIdentifiers(html: string): {
     );
   }
 
-  return { orderIds: [...orderIds], trackingNumbers: [...trackingNumbers], pairs };
+  return pairs;
 }
 
 /** Max characters of email text sent to the extractor (the link-data block is added on top). */
@@ -157,15 +149,29 @@ export function stripInvisible(text: string): string {
   return text.replace(/[\u200B-\u200F\u2060\uFEFF\u00AD\u034F]/g, '');
 }
 
+/** Heads the block of link codes appended to an email's text; pipeline.ts reads it back (linkedCodes). */
+export const LINK_DATA_MARKER = '[Extracted Link Data]';
+
+/**
+ * The link-data block for an email's HTML: one line with the codes of a single link, or one
+ * `[Package #n]` line per link when there are several, so each code stays with its order.
+ * Empty when no link carries a code.
+ */
+export function linkDataBlock(html: string): string {
+  const pairs = extractUrlIdentifiers(html);
+  const describe = (p: UrlIdentifierPair) =>
+    [p.orderId && `Order ID: ${p.orderId}`, p.trackingNumber && `Tracking: ${p.trackingNumber}`].filter(Boolean).join(' ');
+  if (pairs.length === 0) return '';
+  if (pairs.length === 1) return `\n${LINK_DATA_MARKER} ${describe(pairs[0])}`;
+  return `\n${LINK_DATA_MARKER}\n${pairs.map((p, i) => `[Package #${i + 1}] ${describe(p)}`).join('\n')}`;
+}
+
 /**
  * Strips HTML tags, removes script/style/head/svg blocks, converts <br> and </p> to newlines,
  * decodes entities, drops zero-width characters, collapses whitespace, cuts the text to
- * MAX_EMAIL_TEXT_CHARS, then appends order IDs and tracking codes found in links.
+ * MAX_EMAIL_TEXT_CHARS, then appends the link-data block.
  */
 export function cleanHtml(html: string): string {
-  // Extract identifiers from URLs before stripping tags
-  const { orderIds, trackingNumbers, pairs } = extractUrlIdentifiers(html);
-
   // 1. Remove <style>, <script>, <head>, and <svg> blocks
   let text = html.replace(/<(style|script|head|svg)\b[^>]*>[\s\S]*?<\/\1>/gi, '');
   text = text.replace(/<(style|script|head|svg)\b[^>]*\/>/gi, '');
@@ -187,23 +193,22 @@ export function cleanHtml(html: string): string {
     .join('\n')
     .slice(0, MAX_EMAIL_TEXT_CHARS);
 
-  // Link identifiers are appended after the cut, so link-only codes always reach the extractor
-  if (pairs.length > 1) {
-    const lines = pairs.map((p, idx) => {
-      const parts: string[] = [];
-      if (p.orderId) parts.push(`Order ID: ${p.orderId}`);
-      if (p.trackingNumber) parts.push(`Tracking: ${p.trackingNumber}`);
-      return `[Package #${idx + 1}] ${parts.join(' ')}`;
-    });
-    text += `\n[Extracted Link Data]\n${lines.join('\n')}`;
-  } else if (orderIds.length > 0 || trackingNumbers.length > 0) {
-    const metaTokens: string[] = [];
-    if (orderIds.length > 0) metaTokens.push(...orderIds.map((o) => `Order ID: ${o}`));
-    if (trackingNumbers.length > 0) metaTokens.push(...trackingNumbers.map((t) => `Tracking: ${t}`));
-    text += `\n[Extracted Link Data] ${metaTokens.join(' ')}`;
-  }
+  // Appended after the cut, so link-only codes always reach the extractor
+  return text + linkDataBlock(html);
+}
 
-  return text;
+/**
+ * The text the extractor sees for one message: its plain-text part when that is a real one,
+ * otherwise the cleaned HTML; either way followed by the codes found in the HTML's links.
+ */
+export function emailText(payload: GmailMessagePart): string {
+  const { plain, html } = extractMimeBodies(payload);
+  const plainText = plain.join('\n').trim();
+  const htmlText = html.join('\n');
+  // Under 100 characters the plain part is a stub ("view this email in your browser")
+  if (plainText.length < 100) return cleanHtml(htmlText);
+  const lines = stripInvisible(plainText).split('\n').map((line) => line.replace(/[^\S\r\n]+/g, ' ').trimEnd());
+  return lines.join('\n') + linkDataBlock(htmlText);
 }
 
 const SHIPPING_KEYWORDS = [
@@ -262,43 +267,13 @@ export async function fetchUnreadShippingEmails(accessToken: string, afterEpochS
     const subject = getHeader('Subject');
     const sender = getHeader('From');
 
-    const receivedAtIso = new Date(Number(msg.internalDate)).toISOString();
-
-    const { plain, html } = extractMimeBodies(msg.payload);
-    const plainText = plain.join('\n').trim();
-
-    // A real plain-text part is used as is; a stub (under 100 chars) means the HTML is the email
-    let cleanBody = '';
-    const htmlText = html.join('\n');
-    if (plainText.length >= 100) {
-      cleanBody = stripInvisible(plainText)
-        .split('\n')
-        .map((line) => line.replace(/[^\S\r\n]+/g, ' ').trimEnd())
-        .join('\n');
-      if (htmlText) {
-        const { orderIds, trackingNumbers } = extractUrlIdentifiers(htmlText);
-        const metaTokens: string[] = [];
-        for (const o of orderIds) {
-          if (!cleanBody.includes(o)) metaTokens.push(`Order ID: ${o}`);
-        }
-        for (const t of trackingNumbers) {
-          if (!cleanBody.includes(t)) metaTokens.push(`Tracking: ${t}`);
-        }
-        if (metaTokens.length > 0) {
-          cleanBody += `\n[Extracted Link Data] ${metaTokens.join(' ')}`;
-        }
-      }
-    } else {
-      cleanBody = cleanHtml(htmlText);
-    }
-
     parsedEmails.push({
       gmailMessageId: msg.id,
       threadId: msg.threadId,
       subject,
       sender,
-      receivedAtIso,
-      cleanBody,
+      receivedAtIso: new Date(Number(msg.internalDate)).toISOString(),
+      cleanBody: emailText(msg.payload),
     });
   }
 

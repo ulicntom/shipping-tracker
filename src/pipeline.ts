@@ -1,5 +1,5 @@
 import { markEmailProcessed, reconcilePackage, recordExtractionAttempt } from './db.ts';
-import { getValidAccessToken, fetchUnreadShippingEmails } from './gmail.ts';
+import { getValidAccessToken, fetchUnreadShippingEmails, LINK_DATA_MARKER } from './gmail.ts';
 import { extractBatchWithGemini } from './extractor.ts';
 import { syncCarrierStatuses } from './carrier.ts';
 import type { BatchExtractionResult, ExtractedShipment, ParsedEmail } from './types.ts';
@@ -22,8 +22,6 @@ export function selectShipments(email: ParsedEmail, geminiResult: BatchExtractio
   const shipments = geminiResult.isShipping ? geminiResult.shipments : [];
   return consolidateShipments(email, shipments.filter((s) => s.isShipping));
 }
-
-const LINK_DATA_MARKER = '[Extracted Link Data]';
 
 /** Order/tracking pairs that gmail.ts found in the email's links (the "[Extracted Link Data]" block). */
 function linkedCodes(email: ParsedEmail): Array<{ orderId: string | null; tracking: string }> {

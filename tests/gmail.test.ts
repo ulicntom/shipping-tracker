@@ -367,11 +367,25 @@ test('extractUrlIdentifiers extracts AliExpress and Uniqlo tracking numbers and 
     </div>
   `;
 
-  const { orderIds, trackingNumbers } = extractUrlIdentifiers(html);
-  assert.ok(orderIds.includes('3077428918307671'));
-  assert.ok(trackingNumbers.includes('DR4631417236E'));
+  const pairs = extractUrlIdentifiers(html);
+  assert.ok(pairs.some((p) => p.orderId === '3077428918307671'));
+  assert.ok(pairs.some((p) => p.trackingNumber === 'DR4631417236E'));
 
   const cleaned = cleanHtml(html);
   assert.ok(cleaned.includes('Order ID: 3077428918307671'), 'Cleaned text must include extracted order ID');
   assert.ok(cleaned.includes('Tracking: DR4631417236E'), 'Cleaned text must include extracted tracking number');
+});
+
+test('the link-data block is one line for one link and one line per link for several', () => {
+  const link = (order: string, code: string) => `<a href="https://shop.example/track?orderId=${order}&trackNumber=${code}">track</a>`;
+  assert.strictEqual(
+    cleanHtml(`<p>Shipped</p>${link('A1111111', 'LP00111111111')}`),
+    'Shipped\ntrack\n[Extracted Link Data] Order ID: A1111111 Tracking: LP00111111111'
+  );
+  assert.strictEqual(
+    cleanHtml(`<p>Shipped</p>${link('A1111111', 'LP00111111111')}${link('B2222222', 'LP00222222222')}`),
+    'Shipped\ntracktrack\n[Extracted Link Data]\n' +
+      '[Package #1] Order ID: A1111111 Tracking: LP00111111111\n[Package #2] Order ID: B2222222 Tracking: LP00222222222'
+  );
+  assert.strictEqual(cleanHtml('<p>No links here</p>'), 'No links here');
 });

@@ -35,8 +35,11 @@ beforeEach(() => {
 
 afterEach(() => {
   globalThis.fetch = originalFetch;
-  process.env.SEVENTEENTRACK_EMAIL = originalEmail;
-  process.env.SEVENTEENTRACK_PASSWORD = originalPass;
+  // Assigning undefined would store the string "undefined"
+  if (originalEmail === undefined) delete process.env.SEVENTEENTRACK_EMAIL;
+  else process.env.SEVENTEENTRACK_EMAIL = originalEmail;
+  if (originalPass === undefined) delete process.env.SEVENTEENTRACK_PASSWORD;
+  else process.env.SEVENTEENTRACK_PASSWORD = originalPass;
   reset17TrackBuyerSession();
   closeDb();
 });
@@ -144,11 +147,9 @@ test('sync17TrackBuyer registers untracked packages, parses updates, and archive
   };
 
   // Sync with a new untracked package 'NEW123456' plus existing ones
-  const updates = await sync17TrackBuyer(
-    ['YT2630200704530542', 'DR4631417236E', 'NEW123456'],
-    'user@test.com',
-    'secret'
-  );
+  process.env.SEVENTEENTRACK_EMAIL = 'user@test.com';
+  process.env.SEVENTEENTRACK_PASSWORD = 'secret';
+  const updates = await sync17TrackBuyer(['YT2630200704530542', 'DR4631417236E', 'NEW123456']);
 
   // Assert NEW123456 was registered with TrackNos array
   const addCall = apiCalls.find((c) => c.method === 'AddTrackNo');
@@ -212,7 +213,9 @@ test('sync17TrackBuyer moves invalid numbers to Misc and skips items 17TRACK is 
     return new Response(JSON.stringify({ Code: 0 }), { status: 200 });
   };
 
-  const updates = await sync17TrackBuyer(['4037624946', 'LR296447985NL', 'DR4631417236E'], 'user@test.com', 'secret');
+  process.env.SEVENTEENTRACK_EMAIL = 'user@test.com';
+  process.env.SEVENTEENTRACK_PASSWORD = 'secret';
+  const updates = await sync17TrackBuyer(['4037624946', 'LR296447985NL', 'DR4631417236E']);
 
   assert.deepStrictEqual(updates.map((u) => u.trackingNumber), ['DR4631417236E']);
   assert.strictEqual(updates[0].carrier, 'AliExpress → Czech Post');

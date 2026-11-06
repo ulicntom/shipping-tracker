@@ -242,9 +242,11 @@ function credentials(): { email: string; pass: string } | null {
   return email && pass ? { email, pass } : null;
 }
 
-async function ensureSession(email: string, pass: string): Promise<string[]> {
+async function ensureSession(): Promise<string[]> {
   if (!cachedCookies || Date.now() - lastLoginTimeMs > SESSION_TTL_MS) {
-    await login17TrackBuyer(email, pass);
+    const creds = credentials();
+    if (!creds) throw new Error('SEVENTEENTRACK_EMAIL and SEVENTEENTRACK_PASSWORD must be set.');
+    await login17TrackBuyer(creds.email, creds.pass);
   }
   return cachedCookies!;
 }
@@ -515,12 +517,8 @@ async function labelArchivedAlternates(cookies: string[]): Promise<void> {
  * Numbers 17TRACK refuses to add, or lists as invalid, are moved to Misc. Items still being searched
  * produce no update, so a package keeps its current status until 17TRACK has a result.
  */
-export async function sync17TrackBuyer(
-  trackingNumbers: string[],
-  email: string,
-  pass: string
-): Promise<CarrierWebhookUpdate[]> {
-  const cookies = await ensureSession(email, pass);
+export async function sync17TrackBuyer(trackingNumbers: string[]): Promise<CarrierWebhookUpdate[]> {
+  const cookies = await ensureSession();
   const items = await listTracks(cookies, false);
   const listed = new Set(items.map(trackNo));
   const requested = new Set(trackingNumbers);
@@ -606,8 +604,7 @@ export async function syncCarrierStatuses(): Promise<{ checked: number; updated:
     return { checked: 0, updated: 0 };
   }
 
-  const creds = credentials();
-  if (!creds) {
+  if (!credentials()) {
     const error = 'No 17TRACK credentials configured (set SEVENTEENTRACK_EMAIL and SEVENTEENTRACK_PASSWORD in .env).';
     console.info(`[CARRIER] ${error}`);
     return { checked: codes.length, updated: 0, error };
@@ -615,7 +612,7 @@ export async function syncCarrierStatuses(): Promise<{ checked: number; updated:
 
   let updates: CarrierWebhookUpdate[] = [];
   try {
-    updates = await sync17TrackBuyer(codes, creds.email, creds.pass);
+    updates = await sync17TrackBuyer(codes);
   } catch (err) {
     // The sync goes on (emails are already reconciled), but the caller must not report success
     const error = err instanceof Error ? err.message : String(err);
@@ -656,8 +653,7 @@ export interface Import17TrackResult {
 export async function importDbPackagesTo17Track(
   options: { includeDelivered?: boolean } = { includeDelivered: true }
 ): Promise<Import17TrackResult> {
-  const creds = credentials();
-  if (!creds) {
+  if (!credentials()) {
     throw new Error('SEVENTEENTRACK_EMAIL and SEVENTEENTRACK_PASSWORD are required to import into 17TRACK.');
   }
 
@@ -665,7 +661,7 @@ export async function importDbPackagesTo17Track(
   const result: Import17TrackResult = { total: packages.length, registered: 0, remarksUpdated: 0, archived: 0, skipped: 0, errors: [] };
   if (packages.length === 0) return result;
 
-  const cookies = await ensureSession(creds.email, creds.pass);
+  const cookies = await ensureSession();
   const account = new Map<string, { trackInfoId: string; remark?: string; archived: boolean }>();
   const remember = (item: TrackItem, archived: boolean) => {
     const num = trackNo(item);
@@ -741,11 +737,10 @@ export async function importDbPackagesTo17Track(
  * account, taking merchant and items from the "[Merchant] Item" remark.
  */
 export async function rehydrateFrom17Track(): Promise<{ rehydrated: number }> {
-  const creds = credentials();
-  if (!creds) return { rehydrated: 0 };
+  if (!credentials()) return { rehydrated: 0 };
 
   try {
-    const cookies = await ensureSession(creds.email, creds.pass);
+    const cookies = await ensureSession();
     const active = (await listTracks(cookies, false)).map((item) => ({ item, archived: false }));
     let archived: Array<{ item: TrackItem; archived: boolean }> = [];
     try {

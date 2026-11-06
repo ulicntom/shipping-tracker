@@ -1,94 +1,91 @@
 // Dashboard actions. Every handler is called from an onclick attribute rendered by src/views.ts.
 'use strict';
 
-async function trigger17TrackSync(btn) {
+/**
+ * Sends one request for a button and reloads the page to show the result. On failure it shows
+ * the server's error message and enables the button again.
+ */
+async function send(btn, method, path, body, failure) {
+  btn.disabled = true;
+  try {
+    const res = await fetch(path, {
+      method,
+      headers: body ? { 'Content-Type': 'application/json' } : undefined,
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    if (res.ok) return window.location.reload();
+    const data = await res.json().catch(() => ({}));
+    alert(failure + ': ' + (data.error || res.status + ' ' + res.statusText));
+  } catch (err) {
+    alert(failure + ': ' + err.message);
+  }
+  btn.disabled = false;
+}
+
+function packagePath(btn, action) {
+  return '/api/packages/' + btn.dataset.id + (action ? '/' + action : '');
+}
+
+function packageName(btn) {
+  return btn.dataset.name || 'Package';
+}
+
+/** Runs a sync from a header button, which reads "Syncing…" meanwhile. */
+async function runSync(btn, path, label, onSuccess) {
   btn.disabled = true;
   const original = btn.innerHTML; // keeps the label's wide-only span
   btn.textContent = 'Syncing…';
   try {
-    const res = await fetch('/api/sync-17track', { method: 'POST' });
-    const data = await res.json();
+    const res = await fetch(path, { method: 'POST' });
+    const data = await res.json().catch(() => ({}));
     if (res.ok && data.success) {
-      alert('17TRACK Sync complete! Registered: ' + data.registered + ', Remarks: ' + data.remarksUpdated + ', Archived: ' + data.archived);
+      onSuccess(data);
       window.location.reload();
     } else {
-      alert('17TRACK Sync failed: ' + (data.error || 'Unknown error'));
+      alert(label + ' failed: ' + (data.error || res.status + ' ' + res.statusText));
     }
   } catch (err) {
-    alert('17TRACK Sync error: ' + err.message);
+    alert(label + ' error: ' + err.message);
   } finally {
     btn.disabled = false;
     btn.innerHTML = original;
   }
 }
 
-async function triggerSync(btn) {
-  btn.disabled = true;
-  const original = btn.innerHTML;
-  btn.textContent = 'Syncing…';
-  try {
-    const res = await fetch('/api/sync', { method: 'POST' });
-    if (res.ok) {
-      window.location.reload();
-    } else {
-      alert('Sync failed: ' + (await res.text()));
-    }
-  } catch (err) {
-    alert('Sync error: ' + err.message);
-  } finally {
-    btn.disabled = false;
-    btn.innerHTML = original;
-  }
+function triggerSync(btn) {
+  return runSync(btn, '/api/sync', 'Sync', () => {});
 }
 
-async function updateStatus(id, status) {
-  try {
-    const res = await fetch('/api/packages/' + id + '/status', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ status }),
-    });
-    if (res.ok) {
-      window.location.reload();
-    } else {
-      alert('Failed to update package: ' + (await res.text()));
-    }
-  } catch (err) {
-    alert('Error: ' + err.message);
-  }
+function trigger17TrackSync(btn) {
+  return runSync(btn, '/api/sync-17track', '17TRACK Sync', (data) =>
+    alert('17TRACK Sync complete! Registered: ' + data.registered + ', Remarks: ' + data.remarksUpdated + ', Archived: ' + data.archived)
+  );
 }
 
-async function markDelivered(btn) {
-  const id = btn.getAttribute('data-id');
-  const name = btn.getAttribute('data-name') || 'Package';
-  if (!confirm('Mark "' + name + '" (#' + id + ') as Delivered?')) return;
-  await updateStatus(id, 'delivered');
+function markDelivered(btn) {
+  if (!confirm('Mark "' + packageName(btn) + '" (#' + btn.dataset.id + ') as Delivered?')) return;
+  return send(btn, 'POST', packagePath(btn, 'status'), { status: 'delivered' }, 'Failed to update package');
 }
 
-async function revertStatus(btn) {
-  const id = btn.getAttribute('data-id');
-  const name = btn.getAttribute('data-name') || 'Package';
+const REVERT_CHOICES = { 1: 'shipped', 2: 'out_for_delivery', 3: 'ordered' };
+
+function revertStatus(btn) {
   const choice = prompt(
-    'Revert "' + name + '" (#' + id + ') to status:\n1 = shipped (default)\n2 = out_for_delivery\n3 = ordered',
+    'Revert "' + packageName(btn) + '" (#' + btn.dataset.id + ') to status:\n1 = shipped (default)\n2 = out_for_delivery\n3 = ordered',
     'shipped'
   );
   if (choice === null) return;
-  let status = choice.trim().toLowerCase();
-  if (status === '1') status = 'shipped';
-  else if (status === '2') status = 'out_for_delivery';
-  else if (status === '3') status = 'ordered';
-
-  const valid = ['shipped', 'out_for_delivery', 'ordered'];
-  if (!valid.includes(status)) {
+  const typed = choice.trim().toLowerCase();
+  const status = REVERT_CHOICES[typed] || typed;
+  if (!Object.values(REVERT_CHOICES).includes(status)) {
     alert('Invalid status. Please enter shipped, out_for_delivery, or ordered.');
     return;
   }
-  await updateStatus(id, status);
+  return send(btn, 'POST', packagePath(btn, 'status'), { status }, 'Failed to update package');
 }
 
-async function promptAddTracking(btn) {
-  const id = btn.getAttribute('data-id');
-  const current = btn.getAttribute('data-tracking') || '';
+function promptAddTracking(btn) {
+  const current = btn.dataset.tracking || '';
   const code = prompt(
     current
       ? 'Replace tracking number for this order.\n\nCurrent: ' + current + '\nIt is kept as an alternate, and the order moves back to Active.'
@@ -96,96 +93,35 @@ async function promptAddTracking(btn) {
     current
   );
   if (!code || !code.trim()) return;
-  try {
-    const res = await fetch('/api/packages/' + id + '/tracking', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ trackingNumber: code.trim() }),
-    });
-    if (res.ok) {
-      window.location.reload();
-    } else {
-      const data = await res.json().catch(() => ({}));
-      alert('Failed to add tracking: ' + (data.error || 'Unknown error'));
-    }
-  } catch (err) {
-    alert('Error: ' + err.message);
-  }
+  return send(btn, 'POST', packagePath(btn, 'tracking'), { trackingNumber: code.trim() }, 'Failed to add tracking');
 }
 
-async function promptSetOrder(btn) {
-  const id = btn.getAttribute('data-id');
+function promptSetOrder(btn) {
   const orderId = prompt('Order number (rows with the same order are merged into one):');
   if (!orderId || !orderId.trim()) return;
-  try {
-    const res = await fetch('/api/packages/' + id + '/order', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ orderId: orderId.trim() }),
-    });
-    if (res.ok) {
-      window.location.reload();
-    } else {
-      const data = await res.json().catch(() => ({}));
-      alert('Failed to set order: ' + (data.error || 'Unknown error'));
-    }
-  } catch (err) {
-    alert('Error: ' + err.message);
-  }
+  return send(btn, 'POST', packagePath(btn, 'order'), { orderId: orderId.trim() }, 'Failed to set order');
 }
 
-async function postAction(btn, path, body, failure) {
-  const id = btn.getAttribute('data-id');
-  btn.disabled = true;
-  try {
-    const res = await fetch('/api/packages/' + id + path, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
-    if (res.ok) {
-      window.location.reload();
-    } else {
-      alert(failure + ': ' + (await res.text()));
-      btn.disabled = false;
-    }
-  } catch (err) {
-    alert(failure + ': ' + err.message);
-    btn.disabled = false;
-  }
+function moveToManual(btn) {
+  if (!confirm('Move "' + packageName(btn) + '" to Manual orders?\n\nIts status becomes manual and carrier sync will not move it back to Active.')) return;
+  return send(btn, 'POST', packagePath(btn, 'misc'), { isMisc: true }, 'Failed to move to Manual');
 }
 
-async function moveToManual(btn) {
-  const name = btn.getAttribute('data-name') || 'Package';
-  if (!confirm('Move "' + name + '" to Manual orders?\n\nIts status becomes manual and carrier sync will not move it back to Active.')) return;
-  await postAction(btn, '/misc', { isMisc: true }, 'Failed to move to Manual');
+function moveToActive(btn) {
+  return send(btn, 'POST', packagePath(btn, 'misc'), { isMisc: false }, 'Failed to move to Active');
 }
 
-async function moveToActive(btn) {
-  await postAction(btn, '/misc', { isMisc: false }, 'Failed to move to Active');
+function hideRow(btn) {
+  return send(btn, 'POST', packagePath(btn, 'hidden'), { hidden: true }, 'Failed to hide');
 }
 
-async function hideRow(btn) {
-  await postAction(btn, '/hidden', { hidden: true }, 'Failed to hide');
+function unhideRow(btn) {
+  return send(btn, 'POST', packagePath(btn, 'hidden'), { hidden: false }, 'Failed to unhide');
 }
 
-async function unhideRow(btn) {
-  await postAction(btn, '/hidden', { hidden: false }, 'Failed to unhide');
-}
-
-async function deleteOrder(btn) {
-  const id = btn.getAttribute('data-id');
-  if (!confirm('Are you sure you want to delete order #' + id + '?')) return;
-  try {
-    const res = await fetch('/api/packages/' + id, { method: 'DELETE' });
-    if (res.ok) {
-      window.location.reload();
-    } else {
-      alert('Failed to delete order: ' + (await res.text()));
-    }
-  } catch (err) {
-    alert('Error: ' + err.message);
-  }
+function deleteOrder(btn) {
+  if (!confirm('Are you sure you want to delete order #' + btn.dataset.id + '?')) return;
+  return send(btn, 'DELETE', packagePath(btn), null, 'Failed to delete order');
 }
 
 // ---------------------------------------------------------------------------

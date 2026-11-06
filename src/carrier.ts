@@ -319,6 +319,10 @@ function trackNo(item: TrackItem): string {
   return String(item.FTrackNo ?? '').trim();
 }
 
+function trackInfoId(item: TrackItem): string | undefined {
+  return item.FTrackInfoId ? String(item.FTrackInfoId) : undefined;
+}
+
 /**
  * How long a code may sit as invalid before we believe it: 17TRACK can list a brand-new number as
  * "not found" until the carrier's first scan. Generous enough that the unknown timezone of
@@ -470,6 +474,18 @@ async function syncRemark(cookies: string[], trackInfoId: string | undefined, cu
   await setRemark(cookies, trackInfoId, desired).catch(() => false);
 }
 
+/** Archives an item to free its active slot. Best effort: the next sync tries again. */
+async function archiveQuietly(cookies: string[], item: TrackItem): Promise<void> {
+  const id = trackInfoId(item);
+  if (id) await archive(cookies, id).catch(() => {});
+}
+
+/** A code that needs no more tracking: bring its remark up to date, then archive it. */
+async function retire(cookies: string[], item: TrackItem, remark: string): Promise<void> {
+  await syncRemark(cookies, trackInfoId(item), item.FRemark, remark);
+  await archiveQuietly(cookies, item);
+}
+
 /**
  * Keeps remarks of archived codes current: earlier codes get "[moved to X]" (so a cold start re-links
  * them), retired codes get their delivered/[misc] remark. Active codes are handled in the main loop.
@@ -477,8 +493,8 @@ async function syncRemark(cookies: string[], trackInfoId: string | undefined, cu
 async function labelArchivedAlternates(cookies: string[]): Promise<void> {
   for (const item of await listTracks(cookies, true)) {
     const num = trackNo(item);
-    if (!num || !item.FTrackInfoId) continue;
-    const id = String(item.FTrackInfoId);
+    const id = trackInfoId(item);
+    if (!num || !id) continue;
     const owner = getPackageByAlternateTracking(num);
     if (owner) {
       await syncRemark(cookies, id, item.FRemark, formatAlternateRemark(owner));
@@ -536,13 +552,7 @@ export async function sync17TrackBuyer(
     // code so a cold-start rehydration can re-link it, then archive it so it stops reporting status
     const owner = requested.has(num) ? null : getPackageByAlternateTracking(num);
     if (owner) {
-      if (item.FTrackInfoId) {
-        const id = String(item.FTrackInfoId);
-        await setRemark(cookies, id, formatAlternateRemark(owner)).catch(() => false);
-        await archive(cookies, id).catch(() => {
-          // Non-critical: retried on the next sync
-        });
-      }
+      await retire(cookies, item, formatAlternateRemark(owner));
       continue;
     }
 
@@ -557,13 +567,7 @@ export async function sync17TrackBuyer(
     } else if (pkg && (pkg.status === 'delivered' || (pkg.isMisc && isConfirmedInvalid(item)))) {
       // Needs no more tracking (delivered, or a confirmed-untrackable Misc order): free the active
       // slot. This includes "Not found" codes, which never report delivered themselves.
-      if (item.FTrackInfoId) {
-        const id = String(item.FTrackInfoId);
-        await syncRemark(cookies, id, item.FRemark, formatRetiredRemark(pkg));
-        await archive(cookies, id).catch(() => {
-          // Non-critical: retried on the next sync
-        });
-      }
+      await retire(cookies, item, formatRetiredRemark(pkg));
       continue;
     }
 
@@ -576,16 +580,12 @@ export async function sync17TrackBuyer(
     }
     if (requested.has(num)) {
       const pkg = getPackageByTracking(num);
-      if (pkg) await syncRemark(cookies, item.FTrackInfoId ? String(item.FTrackInfoId) : undefined, item.FRemark, format17TrackRemark(pkg));
+      if (pkg) await syncRemark(cookies, trackInfoId(item), item.FRemark, format17TrackRemark(pkg));
     }
     if (state === 'searching') continue;
     const update = parseTrackItem(item);
     updates.push(update);
-    if (update.status === 'delivered' && item.FTrackInfoId) {
-      await archive(cookies, String(item.FTrackInfoId)).catch(() => {
-        // Non-critical: retried on the next sync
-      });
-    }
+    if (update.status === 'delivered') await archiveQuietly(cookies, item);
   }
 
   try {
@@ -670,7 +670,7 @@ export async function importDbPackagesTo17Track(
   const remember = (item: TrackItem, archived: boolean) => {
     const num = trackNo(item);
     if (num && !account.has(num)) {
-      account.set(num, { trackInfoId: String(item.FTrackInfoId ?? ''), remark: item.FRemark, archived });
+      account.set(num, { trackInfoId: trackInfoId(item) ?? '', remark: item.FRemark, archived });
     }
   };
   (await listTracks(cookies, false)).forEach((item) => remember(item, false));

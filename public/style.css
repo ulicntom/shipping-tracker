@@ -131,7 +131,13 @@ header { display: flex; justify-content: space-between; align-items: center; mar
 table { width: 100%; border-collapse: collapse; border: 1px solid var(--border-strong); font-size: 0.875rem; margin-bottom: 24px; }
 th, td { border: 1px solid var(--border); padding: 6px 9px; text-align: left; vertical-align: middle; }
 th { background: var(--th-bg); color: var(--th-text); font-weight: 600; }
-tr:nth-child(even) { background: var(--row-alt); }
+/* One <tbody> per package (its row plus its linked codes' sub-rows), striped as a group */
+tbody:nth-of-type(even) > tr { background: var(--row-alt); }
+tr.sub-row td { border-top: hidden; padding-top: 2px; font-size: 0.8rem; }
+tr.sub-row td:first-child { padding-left: 16px; white-space: nowrap; }
+.sub-mark { color: var(--text-faint); }
+.linked-leg { font-size: 0.8em; color: var(--text-2); margin-top: 4px; }
+.linked-event { padding-left: 14px; }
 
 /* Cells */
 .status { font-weight: bold; }
@@ -157,6 +163,7 @@ tr:nth-child(even) { background: var(--row-alt); }
 .cp-time { color: var(--text-faint); margin-right: 4px; font-variant-numeric: tabular-nums; }
 .emails { font-size: 0.78rem; color: var(--text-2); margin-top: 3px; }
 .emails summary { cursor: pointer; }
+.emails > a, .emails li:last-child > a { white-space: nowrap; }
 .emails ul { margin: 4px 0 0 0; padding-left: 14px; list-style-type: circle; }
 .emails li { margin-bottom: 3px; overflow-wrap: anywhere; }
 .times-cell { font-size: 0.78rem; color: var(--text-2); line-height: 1.5; white-space: nowrap; }
@@ -216,6 +223,8 @@ button:disabled { opacity: 0.5; cursor: default; }
   /* Title and buttons share one row; long labels, the Gmail badge and the explanations go */
   .wide-only, .gmail-ok, hr { display: none; }
   .narrow-only { display: inline; }
+  .linked-leg.narrow-only { display: block; }
+  tr.sub-row { display: none; }
   header { gap: 8px; margin-bottom: 4px; }
   h1 { font-size: 1rem; white-space: nowrap; }
   .header-actions { flex-wrap: wrap; justify-content: flex-end; gap: 6px; }

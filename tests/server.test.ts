@@ -4,7 +4,7 @@ import vm from 'node:vm';
 import type { AddressInfo } from 'node:net';
 import { createServer } from '../src/server.ts';
 import { gmailSearchUrl, trackingUrl } from '../src/views.ts';
-import { initDb, closeDb, reconcilePackage, recordPackageEmail } from '../src/db.ts';
+import { initDb, closeDb, reconcilePackage, recordPackageEmail, linkSameParcel } from '../src/db.ts';
 
 // Background work started by requests (e.g. the post-login sync) must never reach real services.
 const realFetch = globalThis.fetch;
@@ -143,6 +143,33 @@ test('POST/DELETE /api/packages/:id/same-parcel link two rows and undo it', asyn
   assert.strictEqual((await fetch(`${baseUrl}/api/packages/${order}/same-parcel`, { method: 'DELETE' })).status, 404);
 });
 
+test('a linked code is shown under its package: a sub-row on desktop, a line in the tracking cell on phones', async () => {
+  const order = reconcilePackage({
+    threadId: 'th-order',
+    receivedAtIso: '2026-11-01T12:00:00.000Z',
+    shipment: { isShipping: true, orderId: 'ALZ-555001', trackingNumber: 'CNEU0012345678', merchant: 'Alza', itemSummary: 'Headphones', status: 'shipped' },
+  }).id!;
+  const courier = reconcilePackage({
+    threadId: 'th-courier',
+    receivedAtIso: '2026-11-04T12:00:00.000Z',
+    shipment: { isShipping: true, trackingNumber: 'PPL1234567890', merchant: 'PPL', status: 'shipped' },
+  }).id!;
+  const email = { threadId: 'th', subject: '', sender: '', cleanBody: '' };
+  recordPackageEmail(order, { ...email, gmailMessageId: 'm-order', subject: 'Order shipped', receivedAtIso: '2026-11-01T12:00:00.000Z' });
+  recordPackageEmail(courier, { ...email, gmailMessageId: 'm-ppl', subject: 'PPL: on its way', receivedAtIso: '2026-11-04T12:00:00.000Z' });
+  linkSameParcel(order, courier, 'PPL1234567890');
+
+  const html = await (await fetch(`${baseUrl}/`)).text();
+
+  assert.ok(html.includes('Tracking <strong>1</strong> packages'), 'a linked code is not a package of its own');
+  assert.strictEqual(html.match(/<tr class="sub-row">/g)?.length, 1);
+  assert.ok(html.includes('<div class="linked-leg narrow-only">↳ <a href="https://t.17track.net/en#nums=CNEU0012345678"'));
+  assert.ok(html.includes(`data-id="${order}"`) && html.includes('onclick="unlinkParcel(this)"'));
+  // Both emails, newest first, in the package's list; the search covers both codes and the order
+  assert.ok(/✉ 2 emails<\/summary><ul><li>.*PPL: on its way.*<\/li><li>.*Order shipped/.test(html));
+  assert.ok(html.includes(gmailSearchUrl(['PPL1234567890', 'CNEU0012345678', 'ALZ-555001'])!));
+});
+
 test('the dashboard loads its script from /app.js, which is valid JavaScript', async () => {
   const html = await (await fetch(`${baseUrl}/`)).text();
   assert.ok(html.includes('<script src="/app.js" defer></script>'));
@@ -155,7 +182,7 @@ test('the dashboard loads its script from /app.js, which is valid JavaScript', a
   const js = await res.text();
   assert.doesNotThrow(() => new vm.Script(js));
   const handlers = ['triggerSync', 'trigger17TrackSync', 'markDelivered', 'revertStatus', 'promptAddTracking', 'promptSetOrder'];
-  handlers.push('moveToManual', 'moveToActive', 'hideRow', 'unhideRow', 'deleteOrder');
+  handlers.push('moveToManual', 'moveToActive', 'hideRow', 'unhideRow', 'deleteOrder', 'sameParcel', 'unlinkParcel');
   for (const handler of handlers) {
     assert.ok(js.includes(`function ${handler}(`), handler);
   }

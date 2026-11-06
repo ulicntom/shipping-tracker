@@ -119,6 +119,66 @@ function unhideRow(btn) {
   return send(btn, 'POST', packagePath(btn, 'hidden'), { hidden: false }, 'Failed to unhide');
 }
 
+function describePackage(p) {
+  return [p.merchant || 'Unknown', p.itemSummary, p.trackingNumber || (p.orderId ? '#' + p.orderId : '')].filter(Boolean).join(' · ');
+}
+
+/**
+ * "Same parcel as…": pick the other row of this parcel and, when both have codes, the code with
+ * the detailed tracking. That code drives the status; the other stays visible under it.
+ */
+async function sameParcel(btn) {
+  const id = Number(btn.dataset.id);
+  let packages;
+  try {
+    packages = await (await fetch('/api/packages')).json();
+  } catch (err) {
+    alert('Could not load packages: ' + err.message);
+    return;
+  }
+  const self = packages.find((p) => p.id === id);
+  // Newest first (the API's order); delivered rows too, since a handed-over first leg often says delivered
+  const candidates = packages.filter((p) => p.id !== id && !p.parentId && !p.isHidden).slice(0, 15);
+  if (!self || candidates.length === 0) {
+    alert('There is no other package to link with.');
+    return;
+  }
+  const choice = prompt(
+    'Which package is the same parcel as\n' + describePackage(self) + '?\n\n' +
+      candidates.map((p, i) => i + 1 + ' = ' + describePackage(p)).join('\n')
+  );
+  if (choice === null) return;
+  const other = candidates[Number(choice.trim()) - 1];
+  if (!other) {
+    alert('Enter one of the listed numbers.');
+    return;
+  }
+
+  let mainCode = null;
+  if (self.trackingNumber && other.trackingNumber) {
+    const [newer, older] = [self, other].sort((a, b) => (b.lastEventTimeIso || '').localeCompare(a.lastEventTimeIso || ''));
+    const label = (p) => p.trackingNumber + (p.carrier ? ' (' + p.carrier + ')' : '');
+    const pick = prompt(
+      'Which code has the detailed (last-mile) tracking? It decides the status; the other is shown under it.\n\n' +
+        '1 = ' + label(newer) + '\n2 = ' + label(older),
+      '1'
+    );
+    if (pick === null) return;
+    const main = { 1: newer, 2: older }[pick.trim()];
+    if (!main) {
+      alert('Enter 1 or 2.');
+      return;
+    }
+    mainCode = main.trackingNumber;
+  }
+  return send(btn, 'POST', packagePath(btn, 'same-parcel'), { otherId: other.id, mainCode }, 'Failed to link');
+}
+
+function unlinkParcel(btn) {
+  if (!confirm('Make ' + btn.dataset.tracking + ' a package of its own again?')) return;
+  return send(btn, 'DELETE', packagePath(btn, 'same-parcel'), null, 'Failed to unlink');
+}
+
 function deleteOrder(btn) {
   if (!confirm('Are you sure you want to delete order #' + btn.dataset.id + '?')) return;
   return send(btn, 'DELETE', packagePath(btn), null, 'Failed to delete order');

@@ -42,9 +42,20 @@ interface Column {
   header: string;
   width?: string;
   cell: (pkg: PackageRecord) => string;
+  /** The cell on a linked code's sub-row (desktop only); empty when not set. */
+  sub?: (linked: PackageRecord) => string;
 }
 
-function renderTable(items: PackageRecord[], columns: Column[], emptyMsg: string): string {
+/**
+ * One <tbody> per package: its row, then a sub-row per linked code. The phone layout hides the
+ * sub-rows and shows the linked codes inside the tracking cell instead.
+ */
+function renderTable(
+  items: PackageRecord[],
+  columns: Column[],
+  emptyMsg: string,
+  linkedOf: (pkg: PackageRecord) => PackageRecord[] = () => []
+): string {
   if (items.length === 0) {
     return `<p class="empty-msg">${emptyMsg}</p>`;
   }
@@ -52,10 +63,15 @@ function renderTable(items: PackageRecord[], columns: Column[], emptyMsg: string
     .map((c) => `<th${c.width ? ` style="width: ${c.width};"` : ''}>${c.header}</th>`)
     .join('');
   // data-label lets the narrow-screen CSS show each cell under its header instead of as a column
-  const rows = items
-    .map((pkg) => `<tr>${columns.map((c) => `<td data-label="${escapeHtml(c.header)}">${c.cell(pkg)}</td>`).join('')}</tr>`)
+  const cells = (pkg: PackageRecord, cell: (c: Column) => string) =>
+    columns.map((c) => `<td data-label="${escapeHtml(c.header)}">${cell(c)}</td>`).join('');
+  const groups = items
+    .map((pkg) => {
+      const subRows = linkedOf(pkg).map((linked) => `<tr class="sub-row">${cells(linked, (c) => c.sub?.(linked) ?? '')}</tr>`);
+      return `<tbody><tr>${cells(pkg, (c) => c.cell(pkg))}</tr>${subRows.join('')}</tbody>`;
+    })
     .join('');
-  return `<table><thead><tr>${head}</tr></thead><tbody>${rows}</tbody></table>`;
+  return `<table><thead><tr>${head}</tr></thead>${groups}</table>`;
 }
 
 export function escapeHtml(str?: string | null): string {
@@ -66,6 +82,23 @@ export function escapeHtml(str?: string | null): string {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
+}
+
+function codeLink(code: string, cls = ''): string {
+  const url = trackingUrl(code);
+  return url
+    ? `<a href="${url}" target="_blank" rel="noopener noreferrer"${cls ? ` class="${cls}"` : ''}><code>${escapeHtml(code)}</code></a>`
+    : `<code${cls ? ` class="${cls}"` : ''}>${escapeHtml(code)}</code>`;
+}
+
+/** Phone layout: a linked code as two short lines under the package's own code. */
+function renderLinkedLine(linked: PackageRecord): string {
+  const carrier = linked.carrier ? ` · ${escapeHtml(linked.carrier)}` : '';
+  const event = [linked.lastEventText || linked.latestLocation, formatAge(linked.lastEventTimeIso)].filter(Boolean).join(' · ');
+  return (
+    `<div class="linked-leg narrow-only">↳ ${codeLink((linked.trackingNumber ?? '').trim())}${carrier}` +
+    `${event ? `<div class="linked-event">${escapeHtml(event)}</div>` : ''}</div>`
+  );
 }
 
 function renderTrackingCell(pkg: PackageRecord): string {
@@ -81,19 +114,8 @@ function renderTrackingCell(pkg: PackageRecord): string {
     return `<span class="muted">No code</span>`;
   }
 
-  const primaryUrl = trackingUrl(primary);
-  const primaryHtml = primaryUrl
-    ? `<a href="${primaryUrl}" target="_blank" rel="noopener noreferrer"><code>${escapeHtml(primary)}</code></a>`
-    : `<code>${escapeHtml(primary)}</code>`;
-
-  const altHtml = altCodes
-    .map((code) => {
-      const url = trackingUrl(code);
-      return url
-        ? `<a href="${url}" target="_blank" rel="noopener noreferrer" class="alt-code"><code>${escapeHtml(code)}</code></a>`
-        : `<code class="alt-code">${escapeHtml(code)}</code>`;
-    })
-    .join(' ');
+  const primaryHtml = codeLink(primary);
+  const altHtml = altCodes.map((code) => codeLink(code, 'alt-code')).join(' ');
 
   const orderBadge =
     orderId && orderId !== primary
@@ -193,9 +215,14 @@ export function renderDashboardHtml(
   // The installed app may show this page again from its offline cache; app.js compares this
   // time with the clock to tell a cached copy from a fresh one.
   const renderedAtIso = new Date().toISOString();
+  // A linked code ("Same parcel as…") is shown under its package, never as a package of its own
+  const ids = new Set(packages.map((p) => p.id));
+  const isLinked = (p: PackageRecord) => Boolean(p.parentId && ids.has(p.parentId));
+  const linkedOf = (p: PackageRecord) => packages.filter((c) => isLinked(c) && c.parentId === p.id);
+  const topLevel = packages.filter((p) => !isLinked(p));
   // Hidden rows keep syncing and stay in the database; they just leave the three main tables
-  const hidden = packages.filter((p) => p.isHidden);
-  const visible = packages.filter((p) => !p.isHidden);
+  const hidden = topLevel.filter((p) => p.isHidden);
+  const visible = topLevel.filter((p) => !p.isHidden);
   const active = visible.filter((p) => p.status !== 'delivered' && !p.isMisc);
   const misc = visible.filter((p) => p.status !== 'delivered' && p.isMisc);
   const delivered = visible.filter((p) => p.status === 'delivered');
@@ -246,23 +273,47 @@ export function renderDashboardHtml(
     `<button class="action-btn ${cls}" data-id="${pkg.id}" data-name="${escapeHtml(pkg.merchant || 'Package')}" ` +
     `data-tracking="${escapeHtml(pkg.trackingNumber || '')}" onclick="${handler}(this)"${title ? ` title="${title}"` : ''}>${label}</button>`;
 
-  const statusColumn = (width: string): Column => ({ header: 'Status', width, cell: (p) => statusBadge(p.status) });
+  const statusColumn = (width: string): Column => ({
+    header: 'Status',
+    width,
+    cell: (p) => statusBadge(p.status),
+    sub: (c) => `<span class="sub-mark">↳</span> ${statusBadge(c.status)}`,
+  });
   const merchantColumn: Column = { header: 'Merchant', cell: (p) => `<strong>${escapeHtml(p.merchant || 'Unknown')}</strong>` };
-  const emailsOf = (p: PackageRecord) => options.emails?.get(p.id!) ?? [];
-  const searchTermsOf = (p: PackageRecord) => [p.trackingNumber, ...(p.altTrackingNumbers ?? []), p.orderId];
+  // A package's emails and searchable codes include those of its linked codes
+  const emailsOf = (p: PackageRecord) =>
+    [p, ...linkedOf(p)]
+      .flatMap((r) => options.emails?.get(r.id!) ?? [])
+      .sort((a, b) => b.receivedAtIso.localeCompare(a.receivedAtIso));
+  const searchTermsOf = (p: PackageRecord) => [
+    ...[p, ...linkedOf(p)].flatMap((r) => [r.trackingNumber, ...(r.altTrackingNumbers ?? [])]),
+    p.orderId,
+  ];
   const itemsColumn = (fallback: string): Column => ({
     header: 'Items',
     cell: (p) => escapeHtml(p.itemSummary || fallback) + renderEmails(emailsOf(p), gmailSearchUrl(searchTermsOf(p))),
   });
-  const trackingColumn: Column = { header: 'Tracking / Reference', cell: renderTrackingCell };
-  const eventColumn: Column = { header: 'Location / Event', cell: renderEventCell };
-  const timesColumn: Column = { header: 'Times', width: '165px', cell: timesCell };
+  const trackingColumn: Column = {
+    header: 'Tracking / Reference',
+    cell: (p) => renderTrackingCell(p) + linkedOf(p).map(renderLinkedLine).join(''),
+    sub: renderTrackingCell,
+  };
+  const eventColumn: Column = { header: 'Location / Event', cell: renderEventCell, sub: renderEventCell };
+  const timesColumn: Column = { header: 'Times', width: '165px', cell: timesCell, sub: timesCell };
+  const carrierCell = (p: PackageRecord) => (p.carrier ? escapeHtml(p.carrier) : '<span class="meta-text">—</span>');
+  const sameParcelButton = (p: PackageRecord) =>
+    button(p, '⇄ Same parcel…', 'sameParcel', 'btn-sec', 'This row and another are one parcel (e.g. a courier took over): link them');
+  const unlinkButton = (c: PackageRecord, cls = 'btn-sec') =>
+    button(c, '⇤ Unlink', 'unlinkParcel', cls, `Make ${escapeHtml(c.trackingNumber || '')} a package of its own again`);
+  // Phones hide the sub-rows, so their Unlink buttons sit with the package's own actions
+  const narrowUnlinks = (p: PackageRecord) => linkedOf(p).map((c) => unlinkButton(c, 'btn-sec narrow-only')).join('');
+  const actionsSub = (c: PackageRecord) => `<div class="actions">${unlinkButton(c)}</div>`;
 
   const trackedColumns: Column[] = [
     statusColumn('130px'),
     merchantColumn,
     itemsColumn('Package Shipment'),
-    { header: 'Carrier', cell: (p) => (p.carrier ? escapeHtml(p.carrier) : '<span class="meta-text">—</span>') },
+    { header: 'Carrier', cell: carrierCell, sub: carrierCell },
     trackingColumn,
     eventColumn,
     timesColumn,
@@ -273,9 +324,12 @@ export function renderDashboardHtml(
         <div class="actions">
           ${p.status === 'delivered' ? button(p, '↩ Revert', 'revertStatus', 'btn-revert') : button(p, 'Mark Delivered', 'markDelivered')}
           ${p.orderId ? '' : button(p, 'Set order #', 'promptSetOrder', 'btn-sec', 'Link to an order; merges rows of the same order')}
+          ${p.status === 'delivered' ? '' : sameParcelButton(p)}
           ${p.status === 'delivered' ? '' : button(p, '→ Manual', 'moveToManual', 'btn-sec', 'Move to Manual orders; carrier sync will not move it back')}
           ${button(p, '⊘ Hide', 'hideRow', 'btn-sec', 'Hide from the dashboard; it keeps syncing and can be unhidden')}
+          ${narrowUnlinks(p)}
         </div>`,
+      sub: actionsSub,
     },
   ];
 
@@ -329,9 +383,12 @@ export function renderDashboardHtml(
               : ''
           }
           ${p.orderId ? '' : button(p, 'Set order #', 'promptSetOrder', 'btn-sec', 'Link to an order; merges rows of the same order')}
+          ${sameParcelButton(p)}
           ${button(p, '⊘ Hide', 'hideRow', 'btn-sec', 'Hide from the dashboard; it keeps syncing and can be unhidden')}
           ${button(p, '✕', 'deleteOrder', 'btn-del', 'Delete order')}
+          ${narrowUnlinks(p)}
         </div>`,
+      sub: actionsSub,
     },
   ];
 
@@ -372,7 +429,7 @@ export function renderDashboardHtml(
         </header>
 
         <div class="summary-box">
-          Tracking <strong>${packages.length}</strong> packages (${active.length} active, ${misc.length} misc, ${delivered.length} delivered).
+          Tracking <strong>${topLevel.length}</strong> packages (${active.length} active, ${misc.length} misc, ${delivered.length} delivered).
           <span class="wide-only">Auto-sync runs every 30 minutes; it can only show what 17TRACK already has, and 17TRACK
           re-queries carriers on its own schedule (the <strong>checked</strong> time).
           Times in ${escapeHtml(displayTz())}.</span>
@@ -382,18 +439,18 @@ export function renderDashboardHtml(
 
         <section>
           <h2>Active Shipments (${active.length})</h2>
-          ${renderTable(active, trackedColumns, 'No active shipments currently in transit.')}
+          ${renderTable(active, trackedColumns, 'No active shipments currently in transit.', linkedOf)}
         </section>
 
         <section>
           <h2>Misc / Manual Orders (${misc.length})</h2>
           <p class="meta-text section-note wide-only">Untracked orders, pickup codes, or items unsupported by 17TRACK. Descriptions update from email; status is manual.</p>
-          ${renderTable(misc, miscColumns, 'No miscellaneous or untracked orders.')}
+          ${renderTable(misc, miscColumns, 'No miscellaneous or untracked orders.', linkedOf)}
         </section>
 
         <section>
           <h2>Delivered (${delivered.length})</h2>
-          ${renderTable(delivered, deliveredColumns, 'No delivered shipments recorded yet.')}
+          ${renderTable(delivered, deliveredColumns, 'No delivered shipments recorded yet.', linkedOf)}
         </section>
 
         ${
@@ -402,7 +459,7 @@ export function renderDashboardHtml(
           <details class="hidden-box">
             <summary>Hidden (${hidden.length})</summary>
             <p class="meta-text">Still synced and still in the database, just kept off the tables above.</p>
-            ${renderTable(hidden, hiddenColumns, 'Nothing hidden.')}
+            ${renderTable(hidden, hiddenColumns, 'Nothing hidden.', linkedOf)}
           </details>
         </section>`
             : ''

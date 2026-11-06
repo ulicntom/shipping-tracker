@@ -7,7 +7,7 @@ import {
   getAllPackages,
   getPackageById,
   applyCarrierUpdate,
-  deduplicateExistingPackages,
+  mergeSameOrderPackages,
   getDb,
   insertFromCarrier,
 } from '../src/db.ts';
@@ -282,7 +282,7 @@ test('reconcilePackage does not conflate different orders sharing the same threa
   assert.strictEqual(order2.trackingNumber, 'LR296447985NL');
 });
 
-test('deduplicateExistingPackages merges duplicate packages sharing tracking number or prefix order IDs', () => {
+test('mergeSameOrderPackages merges rows whose order IDs are equal or prefixes of each other', () => {
   const db = getDb();
 
   // Row 1: Shipping confirmation with tracking and truncated 19-digit prefix order ID
@@ -303,13 +303,12 @@ test('deduplicateExistingPackages merges duplicate packages sharing tracking num
     VALUES ('072000903261019235', 'UNIQLO', 'shipped', 'Thank you for your UNIQLO purchase!')
   `).run();
 
-  // Before deduplication: 3 rows
+  // Before merging: 3 rows
   assert.strictEqual(getAllPackages().length, 3);
 
-  const res = deduplicateExistingPackages();
-  assert.ok(res.merged >= 2, 'Must merge both duplicate rows');
+  assert.strictEqual(mergeSameOrderPackages(), 2, 'Must merge both duplicate rows');
 
-  // After deduplication: exactly 1 coherent package
+  // After merging: exactly 1 coherent package
   const all = getAllPackages();
   assert.strictEqual(all.length, 1);
   assert.strictEqual(all[0].trackingNumber, 'CE471904212DE');
@@ -452,8 +451,8 @@ test('reconciliation maintains strict multi-merchant isolation and never merges 
     },
   });
 
-  // Run retroactive deduplication
-  deduplicateExistingPackages();
+  // Merge the whole table, as a cold start does
+  mergeSameOrderPackages();
 
   const all = getAllPackages();
 
@@ -552,17 +551,18 @@ test('untracked emails in one thread with different order IDs stay separate', ()
   assert.strictEqual(getAllPackages().length, 2);
 });
 
-test('deduplicateExistingPackages never lets an exception outrank delivered', () => {
+test('merging an order never lets an exception outrank delivered', () => {
   const db = getDb();
-  db.prepare("INSERT INTO packages (tracking_number, merchant, status) VALUES ('CE111111111DE', 'UNIQLO', 'delivered')").run();
-  db.prepare("INSERT INTO packages (order_id, tracking_number, merchant, status) VALUES ('UQ-123456', 'ce111111111de', 'UNIQLO', 'exception')").run();
+  // A code 17TRACK flagged, and a codeless row of the same order marked delivered by hand
+  db.prepare("INSERT INTO packages (order_id, tracking_number, merchant, status) VALUES ('UQ-123456', 'CE111111111DE', 'UNIQLO', 'exception')").run();
+  db.prepare("INSERT INTO packages (order_id, merchant, status) VALUES ('UQ-123456', 'UNIQLO', 'delivered')").run();
 
-  deduplicateExistingPackages();
+  mergeSameOrderPackages();
 
   const all = getAllPackages();
   assert.strictEqual(all.length, 1);
   assert.strictEqual(all[0].status, 'delivered');
-  assert.strictEqual(all[0].orderId, 'UQ-123456');
+  assert.strictEqual(all[0].trackingNumber, 'CE111111111DE');
 });
 
 test('one order with several tracking codes (cold-start rows + AliExpress email) becomes one package', () => {
@@ -601,13 +601,13 @@ test('one order with several tracking codes (cold-start rows + AliExpress email)
   assert.strictEqual(getAllPackages()[0].trackingNumber, 'DR4631417236E');
 });
 
-test('npm run dedupe folds existing same-order rows into one package', () => {
+test('mergeSameOrderPackages folds existing same-order rows into one package', () => {
   const db = getDb();
   db.prepare("INSERT INTO packages (order_id, tracking_number, merchant, status, last_event_time_iso) VALUES ('3077428918307671', 'AP00100104267837', 'AliExpress', 'delivered', '2026-10-27T08:00:00Z')").run();
   db.prepare("INSERT INTO packages (order_id, tracking_number, merchant, status, last_event_time_iso) VALUES ('3077428918307671', 'AP00100104770983', 'AliExpress', 'shipped', '2026-10-29T08:00:00Z')").run();
   db.prepare("INSERT INTO packages (order_id, tracking_number, merchant, status, last_event_time_iso) VALUES ('3077428918307671', 'DR4631417236E', 'AliExpress', 'shipped', '2026-11-03T11:38:00Z')").run();
 
-  assert.strictEqual(deduplicateExistingPackages().merged, 2);
+  assert.strictEqual(mergeSameOrderPackages(), 2);
   const [pkg, ...rest] = getAllPackages();
   assert.strictEqual(rest.length, 0);
   assert.strictEqual(pkg.trackingNumber, 'DR4631417236E');

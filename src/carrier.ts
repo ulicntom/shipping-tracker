@@ -5,13 +5,13 @@ import {
   applyCarrierUpdate,
   addAlternateTracking,
   setPackageMisc,
-  deduplicateExistingPackages,
   getAllPackages,
   getPackageByAlternateTracking,
   getPackageByTracking,
   getTrackedPackages,
   hasPackageWithTracking,
   insertFromCarrier,
+  mergeSameOrderPackages,
   markMiscByTracking,
   markMiscPinnedByTracking,
 } from './db.ts';
@@ -785,7 +785,7 @@ export async function rehydrateFrom17Track(): Promise<{ rehydrated: number }> {
       addAlternateTracking(primary, alternate);
     }
     // Restored order IDs (from remarks) let rows of the same order merge into one package
-    deduplicateExistingPackages();
+    mergeSameOrderPackages();
 
     if (rehydrated > 0) {
       console.log(`[17TRACK] Rehydrated ${rehydrated} packages from 17TRACK cloud account.`);

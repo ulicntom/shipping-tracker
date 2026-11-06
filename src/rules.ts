@@ -4,14 +4,14 @@
  */
 
 /** Words that extractors (especially LLMs) emit in place of a real tracking number. */
-export const INVALID_TRACKING_WORDS = new Set([
+const INVALID_TRACKING_WORDS = new Set([
   'n/a', 'na', 'none', 'null', 'undefined', 'unknown', 'no', 'tbd', 'pending', '-', '--',
   'false', 'true', 'number', 'details', 'order', 'tracking', 'package', 'shipment',
   'item', 'items', 'delivery', 'standard', 'express', 'courier',
 ]);
 
 /** Words that extractors emit in place of a real order ID. */
-export const INVALID_ORDER_WORDS = new Set([
+const INVALID_ORDER_WORDS = new Set([
   'number', 'details', 'summary', 'confirmation', 'status', 'update', 'shipped', 'delivered',
   'package', 'shipment', 'information', 'n/a', 'na', 'none', 'null', 'undefined', 'unknown',
   '-', '--', 'false', 'true',

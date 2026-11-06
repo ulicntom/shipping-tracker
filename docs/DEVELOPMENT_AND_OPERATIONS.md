@@ -28,7 +28,6 @@ Copy `.env.example` to `.env`.
 - **One-shot sync**: `npm run sync`.
 - **See what extraction would produce**: `npm run extract:month` (Gemini over the last 30 days of unprocessed Gmail, no package writes).
 - **Fix a wrong "delivered"**: the dashboard's ↩ Revert button, or `npm run revert <id> [shipped|out_for_delivery|ordered]`.
-- **Duplicate rows from older versions**: back up `tracker.sqlite`, then `npm run dedupe`.
 - **Inspect the DB**:
   ```bash
   node -e "const { DatabaseSync } = require('node:sqlite'); console.table(new DatabaseSync('tracker.sqlite').prepare('SELECT id, merchant, tracking_number, status, is_misc FROM packages').all())"

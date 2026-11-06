@@ -4,8 +4,6 @@ import { encryptPayload, decryptPayload } from './crypto.ts';
 import type { OAuthTokens, PackageRecord, ExtractedShipment, PackageStatus, CarrierWebhookUpdate } from './types.ts';
 import { STATUS_RANKS } from './types.ts';
 import {
-  INVALID_ORDER_WORDS,
-  INVALID_TRACKING_WORDS,
   isCourierName,
   isMerchantCompatible,
   isValidOrderId,
@@ -437,7 +435,7 @@ export function reconcilePackage(input: ReconcileInput): PackageRecord {
 }
 
 // ---------------------------------------------------------------------------
-// One-off repair: merge duplicates created by older versions of the matcher (npm run dedupe)
+// Merging the rows of one package
 // ---------------------------------------------------------------------------
 
 /** All tracking codes of a row, oldest first (alternates, then the current primary). */
@@ -574,48 +572,19 @@ function absorbOrderSiblings(targetId: number, merchant: string | null): void {
 }
 
 /**
- * Scans the whole table and merges rows that are the same package: same tracking number, or the same
- * order (see sameOrderId) from compatible merchants.
- * Not part of the regular sync (reconcilePackage applies these rules to new emails); run it with
- * `npm run dedupe` to repair data created by older versions.
+ * Merges rows of the same order (see sameOrderId) from compatible merchants into one package, and
+ * returns how many rows were folded in. reconcilePackage applies this rule to each email; the cold
+ * start (rehydrateFrom17Track) runs it over the whole table, because codes restored from 17TRACK
+ * remarks arrive one row per code.
  */
-export function deduplicateExistingPackages(): { merged: number } {
-  const db = getDb();
-  let mergedCount = 0;
-
-  // Clear placeholder identifiers that older extractor versions stored
-  const orderWords = [...INVALID_ORDER_WORDS];
-  db.prepare(`UPDATE packages SET order_id = NULL WHERE LOWER(order_id) IN (${orderWords.map(() => '?').join(', ')})`)
-    .run(...orderWords);
-  const trackingWords = [...INVALID_TRACKING_WORDS];
-  db.prepare(`UPDATE packages SET tracking_number = NULL WHERE LOWER(tracking_number) IN (${trackingWords.map(() => '?').join(', ')})`)
-    .run(...trackingWords);
-
-  const preferring = (field: 'order_id' | 'tracking_number') => (a: PackageRow, b: PackageRow) => {
-    if (a[field] && !b[field]) return -1;
-    if (!a[field] && b[field]) return 1;
+export function mergeSameOrderPackages(): number {
+  // The surviving row is one with a tracking code, then the one furthest along
+  const survivorFirst = (a: PackageRow, b: PackageRow) => {
+    if (a.tracking_number && !b.tracking_number) return -1;
+    if (!a.tracking_number && b.tracking_number) return 1;
     return STATUS_RANKS[b.status] - STATUS_RANKS[a.status];
   };
 
-  // 1. Same tracking number (case-insensitive)
-  const byTracking = new Map<string, PackageRow[]>();
-  for (const r of queryRows('SELECT * FROM packages ORDER BY id')) {
-    if (!isValidTrackingNumber(r.tracking_number)) continue;
-    const key = r.tracking_number!.trim().toUpperCase();
-    byTracking.set(key, [...(byTracking.get(key) ?? []), r]);
-  }
-  for (const group of byTracking.values()) {
-    const [target, ...rest] = group.sort(preferring('order_id'));
-    const dups = rest.filter(
-      (dup) =>
-        isMerchantCompatible(target.merchant, dup.merchant) &&
-        !(target.order_id && dup.order_id && !sameOrderId(target.order_id, dup.order_id))
-    );
-    mergeRows(target, dups);
-    mergedCount += dups.length;
-  }
-
-  // 2. Same order ID (including long-ID prefixes)
   const groups: PackageRow[][] = [];
   for (const r of queryRows('SELECT * FROM packages ORDER BY id')) {
     if (!isValidOrderId(r.order_id)) continue;
@@ -623,14 +592,15 @@ export function deduplicateExistingPackages(): { merged: number } {
     if (group) group.push(r);
     else groups.push([r]);
   }
+
+  let merged = 0;
   for (const group of groups) {
-    const [target, ...rest] = group.sort(preferring('tracking_number'));
+    const [target, ...rest] = group.sort(survivorFirst);
     const dups = rest.filter((dup) => isMerchantCompatible(target.merchant, dup.merchant));
     mergeRows(target, dups);
-    mergedCount += dups.length;
+    merged += dups.length;
   }
-
-  return { merged: mergedCount };
+  return merged;
 }
 
 // ---------------------------------------------------------------------------

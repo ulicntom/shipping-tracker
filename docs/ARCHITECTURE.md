@@ -48,7 +48,7 @@ Emails are applied oldest first, so "newest code wins" follows the real order of
 - **Status:** taken from the rows holding that code, plus any manual status on rows that had no tracking code. Statuses from rows whose code became an alternate are dropped; a stale export-leg row is often archived as "delivered".
 - **Everything else:** carrier, events and location come from the main code's row. The item summary keeps the longest text, and the order ID keeps the longest form.
 
-`deduplicateExistingPackages` (`npm run dedupe`) applies the same rules to the whole table, to repair rows created by older versions. It is not part of the regular sync.
+`mergeSameOrderPackages` applies the one-order rule to the whole table. The cold start runs it after rebuilding from 17TRACK, where every code arrives as its own row; regular syncs don't need it, because `reconcilePackage` applies the rule to each email.
 
 ## SQLite schema
 

@@ -323,7 +323,7 @@ export interface ReconcileInput {
  * Applies one extracted shipment from an email to the database.
  *
  * Emails create packages, attach tracking numbers, and enrich descriptions. They never set
- * `delivered`; live status comes from 17TRACK (updatePackageFromCarrier).
+ * `delivered`; live status comes from 17TRACK (applyCarrierUpdate).
  *
  * With a tracking number:
  *   - known tracking number → fill in missing details; absorb an untracked duplicate of the same order;
@@ -806,11 +806,6 @@ export function applyCarrierUpdate(update: CarrierWebhookUpdate): 'unmatched' | 
 
   const after = getRow(existing.id);
   return CARRIER_FIELDS.some((field) => existing[field] !== after?.[field]) ? 'changed' : 'unchanged';
-}
-
-/** Whether a package owns this code as its main tracking number (the update was applied). */
-export function updatePackageFromCarrier(update: CarrierWebhookUpdate): boolean {
-  return applyCarrierUpdate(update) !== 'unmatched';
 }
 
 /** Inserts a package known only from the 17TRACK account (cold-start rehydration). */

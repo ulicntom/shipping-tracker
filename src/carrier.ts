@@ -14,7 +14,6 @@ import {
   insertFromCarrier,
   markMiscByTracking,
   markMiscPinnedByTracking,
-  updatePackageFromCarrier,
 } from './db.ts';
 
 /**
@@ -773,7 +772,7 @@ export async function rehydrateFrom17Track(): Promise<{ rehydrated: number }> {
       const state = trackState(item);
       if (hasPackageWithTracking(update.trackingNumber)) {
         // An item without a 17TRACK result carries no status worth applying
-        if ((isArchived && !archivedMisc) || state === 'tracked') updatePackageFromCarrier(update);
+        if ((isArchived && !archivedMisc) || state === 'tracked') applyCarrierUpdate(update);
       } else {
         insertFromCarrier(update, parseRemark(item.FRemark));
         if (taggedMisc) markMiscPinnedByTracking(update.trackingNumber);

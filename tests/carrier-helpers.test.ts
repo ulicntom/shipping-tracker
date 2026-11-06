@@ -5,7 +5,7 @@ import {
   closeDb,
   reconcilePackage,
   getTrackedPackages,
-  updatePackageFromCarrier,
+  applyCarrierUpdate,
   getPackageById,
 } from '../src/db.ts';
 
@@ -43,7 +43,7 @@ test('getTrackedPackages lists only packages with a tracking number', () => {
   assert.strictEqual(tracked[0].carrier, 'UPS');
 });
 
-test('updatePackageFromCarrier updates package location and status', () => {
+test('applyCarrierUpdate updates package location and status', () => {
   const initial = reconcilePackage({
     threadId: 'th-3',
     receivedAtIso: '2026-11-01T10:00:00.000Z',
@@ -55,14 +55,14 @@ test('updatePackageFromCarrier updates package location and status', () => {
     },
   });
 
-  const updated = updatePackageFromCarrier({
+  const updated = applyCarrierUpdate({
     trackingNumber: '9400100000000000000000',
     status: 'out_for_delivery',
     latestLocation: 'Austin, TX Distribution Center',
     lastEventText: 'Out for delivery by 6:00 PM',
   });
 
-  assert.strictEqual(updated, true);
+  assert.strictEqual(updated, 'changed');
 
   const pkg = getPackageById(initial.id!);
   assert.ok(pkg);
@@ -71,7 +71,7 @@ test('updatePackageFromCarrier updates package location and status', () => {
   assert.strictEqual(pkg.lastEventText, 'Out for delivery by 6:00 PM');
 });
 
-test('updatePackageFromCarrier prevents status downgrade', () => {
+test('applyCarrierUpdate prevents status downgrade', () => {
   const initial = reconcilePackage({
     threadId: 'th-4',
     receivedAtIso: '2026-11-01T10:00:00.000Z',
@@ -84,7 +84,7 @@ test('updatePackageFromCarrier prevents status downgrade', () => {
   });
 
   // Carrier reports delivered
-  updatePackageFromCarrier({
+  applyCarrierUpdate({
     trackingNumber: '1Z8888888888888888',
     status: 'delivered',
     lastEventText: 'Delivered',
@@ -94,13 +94,13 @@ test('updatePackageFromCarrier prevents status downgrade', () => {
   assert.strictEqual(deliveredPkg!.status, 'delivered');
 
   // Attempt to update with an earlier status like 'shipped' (rank 2)
-  const updated = updatePackageFromCarrier({
+  const updated = applyCarrierUpdate({
     trackingNumber: '1Z8888888888888888',
     status: 'shipped',
     lastEventText: 'Delayed scan notice',
   });
 
-  assert.strictEqual(updated, true);
+  assert.strictEqual(updated, 'changed');
 
   const pkg = getPackageById(initial.id!);
   assert.ok(pkg);
@@ -108,10 +108,10 @@ test('updatePackageFromCarrier prevents status downgrade', () => {
   assert.strictEqual(pkg.lastEventText, 'Delayed scan notice');
 });
 
-test('updatePackageFromCarrier returns false for unknown tracking numbers', () => {
-  const res = updatePackageFromCarrier({
+test('applyCarrierUpdate reports unknown tracking numbers as unmatched', () => {
+  const res = applyCarrierUpdate({
     trackingNumber: 'UNKNOWN-12345',
     status: 'shipped',
   });
-  assert.strictEqual(res, false);
+  assert.strictEqual(res, 'unmatched');
 });

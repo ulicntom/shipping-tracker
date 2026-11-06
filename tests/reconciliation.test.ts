@@ -6,7 +6,7 @@ import {
   reconcilePackage,
   getAllPackages,
   getPackageById,
-  updatePackageFromCarrier,
+  applyCarrierUpdate,
   deduplicateExistingPackages,
   getDb,
   insertFromCarrier,
@@ -91,7 +91,7 @@ test('reconcilePackage prevents status regression on out-of-order emails', () =>
   });
 
   // Carrier (17TRACK) confirms delivery
-  updatePackageFromCarrier({
+  applyCarrierUpdate({
     trackingNumber: '9400100000000000000000',
     status: 'delivered',
   });

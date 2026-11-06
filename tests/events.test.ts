@@ -1,6 +1,6 @@
 import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert';
-import { initDb, closeDb, reconcilePackage, getAllPackages, updatePackageFromCarrier } from '../src/db.ts';
+import { initDb, closeDb, reconcilePackage, getAllPackages, applyCarrierUpdate } from '../src/db.ts';
 import { parseTrackItem, map17TrackStatus, trackState } from '../src/carrier.ts';
 import { renderEventCell, renderDashboardHtml } from '../src/views.ts';
 import type { PackageRecord, TrackingCheckpoint } from '../src/types.ts';
@@ -147,7 +147,7 @@ test('renderEventCell renders empty placeholder, single event, and expandable de
   assert.ok(multiHtml.includes('class="cp-time"'));
 });
 
-test('updatePackageFromCarrier persists last event text, time, and checkpoint history', () => {
+test('applyCarrierUpdate persists last event text, time, and checkpoint history', () => {
   // Insert initial package
   reconcilePackage({
     threadId: 'th-persist-1',
@@ -165,7 +165,7 @@ test('updatePackageFromCarrier persists last event text, time, and checkpoint hi
   ];
 
   // Update from carrier
-  const updated = updatePackageFromCarrier({
+  const updated = applyCarrierUpdate({
     trackingNumber: 'LP001234567890',
     carrier: 'Cainiao',
     status: 'shipped',
@@ -175,7 +175,7 @@ test('updatePackageFromCarrier persists last event text, time, and checkpoint hi
     eventsJson: JSON.stringify(checkpoints),
   });
 
-  assert.strictEqual(updated, true);
+  assert.strictEqual(updated, 'changed');
 
   const pkgs = getAllPackages();
   assert.strictEqual(pkgs.length, 1);
@@ -188,7 +188,7 @@ test('updatePackageFromCarrier persists last event text, time, and checkpoint hi
   assert.strictEqual(pkg.eventsJson, JSON.stringify(checkpoints));
 });
 
-test('updatePackageFromCarrier ignores updates for an earlier handover code', () => {
+test('applyCarrierUpdate ignores updates for an earlier handover code', () => {
   // First insert with handover: primary DR4631417236E and alt AP00100104770983
   reconcilePackage({
     threadId: 'th-handover',
@@ -215,12 +215,12 @@ test('updatePackageFromCarrier ignores updates for an earlier handover code', ()
   });
 
   // The export-leg code is now an alternate: its (stale) 17TRACK status must not move the package
-  const ok = updatePackageFromCarrier({
+  const result = applyCarrierUpdate({
     trackingNumber: 'AP00100104770983',
     status: 'delivered',
     lastEventText: 'Delivered (stale export-leg status)',
   });
-  assert.strictEqual(ok, false);
+  assert.strictEqual(result, 'unmatched');
 
   const pkgs = getAllPackages();
   assert.strictEqual(pkgs.length, 1);
@@ -228,7 +228,7 @@ test('updatePackageFromCarrier ignores updates for an earlier handover code', ()
   assert.strictEqual(pkgs[0].status, 'shipped');
 
   // The live last-mile code still updates it
-  assert.strictEqual(updatePackageFromCarrier({ trackingNumber: 'DR4631417236E', status: 'out_for_delivery' }), true);
+  assert.strictEqual(applyCarrierUpdate({ trackingNumber: 'DR4631417236E', status: 'out_for_delivery' }), 'changed');
   assert.strictEqual(getAllPackages()[0].status, 'out_for_delivery');
 });
 

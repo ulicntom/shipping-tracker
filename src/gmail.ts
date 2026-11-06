@@ -1,5 +1,5 @@
-import type { OAuthTokens, ParsedEmail } from './types.ts';
-import { getTokens, isEmailProcessed, saveTokens } from './db.ts';
+import type { ParsedEmail } from './types.ts';
+import { isEmailProcessed } from './db.ts';
 import { isValidTrackingNumber, isValidOrderId } from './rules.ts';
 
 /** The parts of the Gmail API's message resource that we read. */
@@ -15,65 +15,6 @@ export interface GmailMessageResponse {
   threadId: string;
   internalDate: string;
   payload: GmailMessagePart;
-}
-
-/**
- * Validates and retrieves an active OAuth2 access token.
- * Refreshes the token against Google OAuth endpoint if expired or within 60s of expiring.
- */
-export async function getValidAccessToken(
-  clientId: string,
-  clientSecret: string
-): Promise<string> {
-  const tokens = getTokens();
-  const refreshToken = tokens?.refreshToken || process.env.GMAIL_REFRESH_TOKEN;
-
-  if (!tokens && !refreshToken) {
-    throw new Error('No OAuth tokens found in database. Initial authorization required.');
-  }
-
-  if (tokens && Date.now() < tokens.expiresAtMs - 60000) {
-    return tokens.accessToken;
-  }
-
-  if (!refreshToken) {
-    throw new Error('No refresh token available to refresh Google OAuth access token.');
-  }
-
-  const response = await fetch('https://oauth2.googleapis.com/token', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/x-www-form-urlencoded',
-    },
-    body: new URLSearchParams({
-      grant_type: 'refresh_token',
-      client_id: clientId,
-      client_secret: clientSecret,
-      refresh_token: refreshToken,
-    }).toString(),
-  });
-
-  if (!response.ok) {
-    const errorBody = await response.text();
-    throw new Error(
-      `Failed to refresh Google OAuth access token (${response.status} ${response.statusText}): ${errorBody}`
-    );
-  }
-
-  const data = (await response.json()) as {
-    access_token: string;
-    expires_in: number;
-    refresh_token?: string;
-  };
-
-  const newTokens: OAuthTokens = {
-    accessToken: data.access_token,
-    refreshToken: data.refresh_token || refreshToken,
-    expiresAtMs: Date.now() + data.expires_in * 1000,
-  };
-
-  saveTokens(newTokens);
-  return newTokens.accessToken;
 }
 
 const BODY_KINDS: Record<string, 'plain' | 'html'> = { 'text/plain': 'plain', 'text/html': 'html' };

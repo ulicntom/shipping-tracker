@@ -1,5 +1,6 @@
 import { markEmailProcessed, reconcilePackage, recordExtractionAttempt } from './db.ts';
-import { getValidAccessToken, fetchNewShippingEmails, LINK_DATA_MARKER } from './gmail.ts';
+import { fetchNewShippingEmails, LINK_DATA_MARKER } from './gmail.ts';
+import { getOAuthClient, getValidAccessToken } from './oauth.ts';
 import { extractBatchWithGemini } from './extractor.ts';
 import { syncCarrierStatuses } from './carrier.ts';
 import type { BatchExtractionResult, ExtractedShipment, ParsedEmail } from './types.ts';
@@ -148,16 +149,14 @@ export async function syncPipeline(): Promise<SyncResult> {
     return { ingested: 0, reconciled: 0 };
   }
 
-  const clientId = process.env.GOOGLE_CLIENT_ID;
-  const clientSecret = process.env.GOOGLE_CLIENT_SECRET;
-  if (!clientId || !clientSecret) {
+  if (!getOAuthClient()) {
     console.warn('[SYNC] GOOGLE_CLIENT_ID or GOOGLE_CLIENT_SECRET not set in environment.');
     return { ingested: 0, reconciled: 0 };
   }
 
   isSyncing = true;
   try {
-    const token = await getValidAccessToken(clientId, clientSecret);
+    const token = await getValidAccessToken();
     const after = Math.floor(Date.now() / 1000) - LOOKBACK_DAYS * 24 * 60 * 60;
     const emails = await fetchNewShippingEmails(token, after);
     console.log(`[SYNC] Found ${emails.length} new unprocessed shipping emails.`);

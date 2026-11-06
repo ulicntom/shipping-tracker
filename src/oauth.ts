@@ -1,8 +1,13 @@
 import { getTokens, saveTokens } from './db.ts';
 
-/** Google OAuth2 (read-only Gmail) for the dashboard's Connect Gmail login. */
+/**
+ * Google OAuth2 (read-only Gmail): the dashboard's Connect Gmail login, and the access tokens
+ * every sync needs. Tokens are stored encrypted in SQLite; GMAIL_REFRESH_TOKEN bootstraps a
+ * database that has none (e.g. right after a Render deploy).
+ */
 
 const GMAIL_SCOPE = 'https://www.googleapis.com/auth/gmail.readonly';
+const TOKEN_URL = 'https://oauth2.googleapis.com/token';
 
 export function getOAuthClient(): { clientId: string; clientSecret: string } | null {
   const clientId = process.env.GOOGLE_CLIENT_ID;
@@ -22,6 +27,44 @@ export function buildAuthUrl(clientId: string, redirectUri: string, state: strin
   return url.toString();
 }
 
+/**
+ * POSTs to Google's token endpoint, stores the tokens and returns the access token. Google only
+ * sometimes sends a new refresh token; otherwise `currentRefreshToken` is kept.
+ */
+async function requestTokens(params: Record<string, string>, currentRefreshToken: string, what: string): Promise<string> {
+  const res = await fetch(TOKEN_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams(params).toString(),
+  });
+  if (!res.ok) throw new Error(`${what} failed (${res.status} ${res.statusText}): ${await res.text()}`);
+
+  const data = (await res.json()) as { access_token: string; refresh_token?: string; expires_in?: number };
+  saveTokens({
+    accessToken: data.access_token,
+    refreshToken: data.refresh_token || currentRefreshToken,
+    expiresAtMs: Date.now() + (data.expires_in || 3600) * 1000,
+  });
+  return data.access_token;
+}
+
+/** A Gmail access token, refreshed when it expires within a minute. */
+export async function getValidAccessToken(): Promise<string> {
+  const tokens = getTokens();
+  if (tokens && Date.now() < tokens.expiresAtMs - 60_000) return tokens.accessToken;
+
+  const refreshToken = tokens?.refreshToken || process.env.GMAIL_REFRESH_TOKEN;
+  if (!refreshToken) throw new Error('No Gmail refresh token: use Connect Gmail on the dashboard, or set GMAIL_REFRESH_TOKEN.');
+  const client = getOAuthClient();
+  if (!client) throw new Error('GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET must be set to refresh the Gmail token.');
+
+  return requestTokens(
+    { grant_type: 'refresh_token', client_id: client.clientId, client_secret: client.clientSecret, refresh_token: refreshToken },
+    refreshToken,
+    'Gmail token refresh'
+  );
+}
+
 function storedRefreshToken(): string | undefined {
   try {
     return getTokens()?.refreshToken || undefined;
@@ -30,35 +73,21 @@ function storedRefreshToken(): string | undefined {
   }
 }
 
-/**
- * Exchanges an authorization code for tokens and stores them encrypted in SQLite. When Google
- * issues no refresh token, the previously stored one is kept.
- */
+/** Exchanges the Connect Gmail login's authorization code for tokens and stores them. */
 export async function exchangeCodeForTokens(
   code: string,
   redirectUri: string,
   client: { clientId: string; clientSecret: string }
 ): Promise<void> {
-  const res = await fetch('https://oauth2.googleapis.com/token', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({
+  await requestTokens(
+    {
+      grant_type: 'authorization_code',
       code,
       client_id: client.clientId,
       client_secret: client.clientSecret,
       redirect_uri: redirectUri,
-      grant_type: 'authorization_code',
-    }).toString(),
-  });
-
-  if (!res.ok) {
-    throw new Error(`Token exchange failed (${res.status}): ${await res.text()}`);
-  }
-
-  const data = (await res.json()) as { access_token: string; refresh_token?: string; expires_in?: number };
-  saveTokens({
-    accessToken: data.access_token,
-    refreshToken: data.refresh_token || storedRefreshToken() || process.env.GMAIL_REFRESH_TOKEN || '',
-    expiresAtMs: Date.now() + (data.expires_in || 3600) * 1000,
-  });
+    },
+    storedRefreshToken() || process.env.GMAIL_REFRESH_TOKEN || '',
+    'Token exchange'
+  );
 }

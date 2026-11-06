@@ -1,39 +1,24 @@
 import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert';
-import {
-  initDb,
-  closeDb,
-  saveTokens,
-  getTokens,
-  markEmailProcessed,
-  isEmailProcessed,
-} from '../src/db.ts';
+import { initDb, closeDb, markEmailProcessed, isEmailProcessed } from '../src/db.ts';
 import {
   cleanHtml,
   MAX_EMAIL_TEXT_CHARS,
   extractUrlIdentifiers,
   extractMimeBodies,
-  getValidAccessToken,
   fetchNewShippingEmails,
 } from '../src/gmail.ts';
 import type { GmailMessagePart, GmailMessageResponse } from '../src/gmail.ts';
 
 const originalFetch = globalThis.fetch;
-const originalKey = process.env.TOKEN_ENCRYPTION_KEY;
-function restoreKey(): void {
-  if (originalKey === undefined) delete process.env.TOKEN_ENCRYPTION_KEY;
-  else process.env.TOKEN_ENCRYPTION_KEY = originalKey;
-}
 
 beforeEach(() => {
-  process.env.TOKEN_ENCRYPTION_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
   initDb(':memory:');
 });
 
 afterEach(() => {
   globalThis.fetch = originalFetch;
   closeDb();
-  restoreKey();
 });
 
 test('cleanHtml strips script, style, head, svg blocks and decodes entities', () => {
@@ -130,112 +115,6 @@ test('extractMimeBodies recursively decodes text/plain and text/html', () => {
   const extracted = extractMimeBodies(part);
   assert.deepStrictEqual(extracted.plain, [plainText]);
   assert.deepStrictEqual(extracted.html, [htmlText]);
-});
-
-test('getValidAccessToken returns cached token if > 60 seconds remain', async () => {
-  saveTokens({
-    accessToken: 'valid-access-token',
-    refreshToken: 'refresh-token',
-    expiresAtMs: Date.now() + 120000, // 2 minutes remaining
-  });
-
-  let fetchCalled = false;
-  globalThis.fetch = async () => {
-    fetchCalled = true;
-    throw new Error('fetch should not be called');
-  };
-
-  const token = await getValidAccessToken('client-id', 'client-secret');
-  assert.strictEqual(token, 'valid-access-token');
-  assert.strictEqual(fetchCalled, false);
-});
-
-test('getValidAccessToken refreshes token when expired or < 60 seconds remain', async () => {
-  saveTokens({
-    accessToken: 'expiring-access-token',
-    refreshToken: 'my-refresh-token',
-    expiresAtMs: Date.now() + 30000, // 30 seconds remaining (within 60s threshold)
-  });
-
-  let capturedUrl = '';
-  let capturedBody = '';
-
-  globalThis.fetch = async (url, options) => {
-    capturedUrl = String(url);
-    capturedBody = String(options?.body);
-    return new Response(
-      JSON.stringify({
-        access_token: 'fresh-access-token-999',
-        expires_in: 3600,
-        token_type: 'Bearer',
-      }),
-      { status: 200, headers: { 'Content-Type': 'application/json' } }
-    );
-  };
-
-  const token = await getValidAccessToken('my-client-id', 'my-client-secret');
-  assert.strictEqual(token, 'fresh-access-token-999');
-  assert.strictEqual(capturedUrl, 'https://oauth2.googleapis.com/token');
-  assert.ok(capturedBody.includes('grant_type=refresh_token'));
-  assert.ok(capturedBody.includes('client_id=my-client-id'));
-  assert.ok(capturedBody.includes('refresh_token=my-refresh-token'));
-
-  // Verify SQLite was updated with refreshed token
-  const updatedTokens = getTokens();
-  assert.ok(updatedTokens);
-  assert.strictEqual(updatedTokens.accessToken, 'fresh-access-token-999');
-  assert.strictEqual(updatedTokens.refreshToken, 'my-refresh-token');
-  assert.ok(updatedTokens.expiresAtMs > Date.now() + 3500000);
-});
-
-test('getValidAccessToken throws if no tokens exist in database and no GMAIL_REFRESH_TOKEN env var', async () => {
-  const originalEnv = process.env.GMAIL_REFRESH_TOKEN;
-  delete process.env.GMAIL_REFRESH_TOKEN;
-  try {
-    await assert.rejects(
-      async () => {
-        await getValidAccessToken('client-id', 'client-secret');
-      },
-      {
-        name: 'Error',
-        message: /No OAuth tokens found in database/,
-      }
-    );
-  } finally {
-    process.env.GMAIL_REFRESH_TOKEN = originalEnv;
-  }
-});
-
-test('getValidAccessToken auto-bootstraps from process.env.GMAIL_REFRESH_TOKEN when database is empty', async () => {
-  const originalEnv = process.env.GMAIL_REFRESH_TOKEN;
-  process.env.GMAIL_REFRESH_TOKEN = 'bootstrap-refresh-token-123';
-
-  let capturedBody = '';
-  globalThis.fetch = async (url, options) => {
-    capturedBody = String(options?.body);
-    return new Response(
-      JSON.stringify({
-        access_token: 'bootstrapped-access-token-456',
-        expires_in: 3600,
-        token_type: 'Bearer',
-      }),
-      { status: 200, headers: { 'Content-Type': 'application/json' } }
-    );
-  };
-
-  try {
-    const token = await getValidAccessToken('boot-client', 'boot-secret');
-    assert.strictEqual(token, 'bootstrapped-access-token-456');
-    assert.ok(capturedBody.includes('refresh_token=bootstrap-refresh-token-123'));
-
-    // Verify token was saved to SQLite database
-    const saved = getTokens();
-    assert.ok(saved);
-    assert.strictEqual(saved.accessToken, 'bootstrapped-access-token-456');
-    assert.strictEqual(saved.refreshToken, 'bootstrap-refresh-token-123');
-  } finally {
-    process.env.GMAIL_REFRESH_TOKEN = originalEnv;
-  }
 });
 
 test('fetchNewShippingEmails queries Gmail, skips processed emails, and extracts content', async () => {

@@ -16,7 +16,7 @@ import {
   getValidAccessToken,
   fetchUnreadShippingEmails,
 } from '../src/gmail.ts';
-import type { GmailMessagePart, GmailMessageResponse } from '../src/types.ts';
+import type { GmailMessagePart, GmailMessageResponse } from '../src/gmail.ts';
 
 const originalFetch = globalThis.fetch;
 const originalKey = process.env.TOKEN_ENCRYPTION_KEY;

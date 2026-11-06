@@ -1,12 +1,21 @@
-import type {
-  GmailListResponse,
-  GmailMessagePart,
-  GmailMessageResponse,
-  OAuthTokens,
-  ParsedEmail,
-} from './types.ts';
+import type { OAuthTokens, ParsedEmail } from './types.ts';
 import { getTokens, isEmailProcessed, saveTokens } from './db.ts';
 import { isValidTrackingNumber, isValidOrderId } from './rules.ts';
+
+/** The parts of the Gmail API's message resource that we read. */
+export interface GmailMessagePart {
+  mimeType: string;
+  headers?: Array<{ name: string; value: string }>;
+  body?: { size: number; data?: string };
+  parts?: GmailMessagePart[];
+}
+
+export interface GmailMessageResponse {
+  id: string;
+  threadId: string;
+  internalDate: string;
+  payload: GmailMessagePart;
+}
 
 /**
  * Validates and retrieves an active OAuth2 access token.
@@ -211,6 +220,14 @@ export function emailText(payload: GmailMessagePart): string {
   return lines.join('\n') + linkDataBlock(htmlText);
 }
 
+const GMAIL_MESSAGES_URL = 'https://gmail.googleapis.com/gmail/v1/users/me/messages';
+
+async function gmailGet<T>(url: string | URL, accessToken: string, what: string): Promise<T> {
+  const res = await fetch(url, { headers: { Authorization: `Bearer ${accessToken}` } });
+  if (!res.ok) throw new Error(`Failed to ${what} (${res.status} ${res.statusText}): ${await res.text()}`);
+  return (await res.json()) as T;
+}
+
 const SHIPPING_KEYWORDS = [
   'shipped', 'tracking', 'dispatched', 'parcel', 'delivery',
   'zásilka', 'zasilka', 'balík', 'balik', 'odesláno', 'odeslano', 'doručení', 'doruceni', 'přepravě', 'preprave',
@@ -221,61 +238,26 @@ const SHIPPING_KEYWORDS = [
  * skips IDs already in processed_emails, and returns the rest with their text cleaned.
  */
 export async function fetchUnreadShippingEmails(accessToken: string, afterEpochSeconds: number): Promise<ParsedEmail[]> {
-  const listUrl = new URL('https://gmail.googleapis.com/gmail/v1/users/me/messages');
+  const listUrl = new URL(GMAIL_MESSAGES_URL);
   listUrl.searchParams.set('q', `after:${afterEpochSeconds} (${SHIPPING_KEYWORDS.join(' OR ')})`);
+  const { messages = [] } = await gmailGet<{ messages?: Array<{ id: string }> }>(listUrl, accessToken, 'query Gmail messages');
 
-  const listResponse = await fetch(listUrl.toString(), {
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-    },
-  });
-
-  if (!listResponse.ok) {
-    const errorBody = await listResponse.text();
-    throw new Error(
-      `Failed to query Gmail messages (${listResponse.status} ${listResponse.statusText}): ${errorBody}`
-    );
-  }
-
-  const listData = (await listResponse.json()) as GmailListResponse;
-  const messages = listData.messages || [];
-
-  const unprocessed = messages.filter((msg) => !isEmailProcessed(msg.id));
   const parsedEmails: ParsedEmail[] = [];
-
-  for (const item of unprocessed) {
-    const detailUrl = `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(item.id)}?format=full`;
-    const detailResponse = await fetch(detailUrl, {
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-      },
-    });
-
-    if (!detailResponse.ok) {
-      const errorBody = await detailResponse.text();
-      throw new Error(
-        `Failed to fetch message details for ${item.id} (${detailResponse.status} ${detailResponse.statusText}): ${errorBody}`
-      );
-    }
-
-    const msg = (await detailResponse.json()) as GmailMessageResponse;
-
-    const headers = msg.payload?.headers || [];
-    const getHeader = (name: string): string =>
-      headers.find((h) => h.name.toLowerCase() === name.toLowerCase())?.value || '';
-
-    const subject = getHeader('Subject');
-    const sender = getHeader('From');
-
+  for (const { id } of messages.filter((m) => !isEmailProcessed(m.id))) {
+    const msg = await gmailGet<GmailMessageResponse>(
+      `${GMAIL_MESSAGES_URL}/${encodeURIComponent(id)}?format=full`,
+      accessToken,
+      `fetch message details for ${id}`
+    );
+    const header = (name: string) => msg.payload?.headers?.find((h) => h.name.toLowerCase() === name.toLowerCase())?.value || '';
     parsedEmails.push({
       gmailMessageId: msg.id,
       threadId: msg.threadId,
-      subject,
-      sender,
+      subject: header('Subject'),
+      sender: header('From'),
       receivedAtIso: new Date(Number(msg.internalDate)).toISOString(),
       cleanBody: emailText(msg.payload),
     });
   }
-
   return parsedEmails;
 }

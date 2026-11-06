@@ -52,7 +52,7 @@ Emails are applied oldest first, so "newest code wins" follows the real order of
 
 ## SQLite schema
 
-The file is `TRACKER_DB_PATH` (default `./tracker.sqlite`), opened in WAL mode with mode 0600. `initDb()` creates the tables and adds any missing columns, so older databases upgrade in place.
+The file is `TRACKER_DB_PATH` (default `./tracker.sqlite`), opened in WAL mode with mode 0600. `initDb()` creates the tables if they don't exist. There are no migrations: Render starts from an empty database on every deploy.
 
 ### `packages`
 

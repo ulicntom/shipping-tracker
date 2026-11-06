@@ -20,26 +20,6 @@ import {
 
 let currentDb: DatabaseSync | null = null;
 
-/** Columns added after the first release; older databases get them via ALTER TABLE on startup. */
-const PACKAGE_COLUMN_MIGRATIONS: Array<[name: string, definition: string]> = [
-  ['thread_id', "TEXT DEFAULT ''"],
-  ['last_gmail_message_id', "TEXT DEFAULT ''"],
-  ['order_id', 'TEXT'],
-  ['alt_tracking_numbers', 'TEXT'],
-  ['latest_location', 'TEXT'],
-  ['ordered_at_iso', 'TEXT'],
-  ['updated_at_iso', "TEXT DEFAULT ''"],
-  ['estimated_delivery_iso', 'TEXT'],
-  ['tracker_registered', 'INTEGER NOT NULL DEFAULT 0'],
-  ['is_misc', 'INTEGER NOT NULL DEFAULT 0'],
-  ['last_event_text', 'TEXT'],
-  ['last_event_time_iso', 'TEXT'],
-  ['events_json', 'TEXT'],
-  ['carrier_checked_at_iso', 'TEXT'],
-  ['is_hidden', 'INTEGER NOT NULL DEFAULT 0'],
-  ['misc_pinned', 'INTEGER NOT NULL DEFAULT 0'],
-];
-
 export function initDb(dbPath: string = process.env.TRACKER_DB_PATH || 'tracker.sqlite'): DatabaseSync {
   if (currentDb) {
     currentDb.close();
@@ -101,18 +81,7 @@ export function initDb(dbPath: string = process.env.TRACKER_DB_PATH || 'tracker.
       is_hidden INTEGER NOT NULL DEFAULT 0,
       misc_pinned INTEGER NOT NULL DEFAULT 0
     );
-  `);
 
-  const existingCols = new Set(
-    (currentDb.prepare('PRAGMA table_info(packages)').all() as Array<{ name: string }>).map((c) => c.name)
-  );
-  for (const [name, definition] of PACKAGE_COLUMN_MIGRATIONS) {
-    if (!existingCols.has(name)) currentDb.exec(`ALTER TABLE packages ADD COLUMN ${name} ${definition};`);
-  }
-  // status_rank used to be stored; it is now derived from status (STATUS_RANKS).
-  if (existingCols.has('status_rank')) currentDb.exec('ALTER TABLE packages DROP COLUMN status_rank;');
-
-  currentDb.exec(`
     CREATE UNIQUE INDEX IF NOT EXISTS idx_packages_tracking
       ON packages(tracking_number)
       WHERE tracking_number IS NOT NULL AND tracking_number != '';

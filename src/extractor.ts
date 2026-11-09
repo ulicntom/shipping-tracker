@@ -43,6 +43,7 @@ Set isShipping=false for:
 - Digital purchases, Steam games, software licenses, SaaS invoices, bank statements
 - Airline tickets, train tickets, hotel bookings, event tickets
 - Marketing newsletters, discount promos, or review requests
+Only report a trackingNumber that the email presents as a shipment or tracking number, or that appears in a carrier tracking link or the [Extracted Link Data] block. Never report pickup codes, PINs, phone numbers, customer, invoice or account numbers, or unlabelled numbers as a trackingNumber; if there is no such code, set trackingNumber to null.
 Output one shipment per physical parcel. If an email lists several parcels with their own tracking numbers, output one entry each.
 If the same parcel has several codes (e.g. the current code in the text and an earlier code only in a link or the [Extracted Link Data] block), report the code named in the text as trackingNumber and the others in altTrackingNumbers.`;
 

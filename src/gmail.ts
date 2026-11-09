@@ -170,8 +170,9 @@ async function gmailGet<T>(url: string | URL, accessToken: string, what: string)
 }
 
 const SHIPPING_KEYWORDS = [
-  'shipped', 'tracking', 'dispatched', 'parcel', 'delivery',
+  'shipped', 'tracking', 'dispatched', 'parcel', 'delivery', 'delivered', 'pickup',
   'zásilka', 'zasilka', 'balík', 'balik', 'odesláno', 'odeslano', 'doručení', 'doruceni', 'přepravě', 'preprave',
+  'doručeno', 'doruceno', 'připraveno', 'pripraveno', 'vyzvednutí', 'vyzvednuti',
 ];
 
 /**

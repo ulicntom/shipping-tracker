@@ -31,7 +31,7 @@ The sync runs at startup, every 30 minutes, after a web Gmail login, and on dema
 
 ## Reconciliation
 
-`reconcilePackage` applies one extracted shipment. See the identity rules in `CLAUDE.md`.
+`reconcilePackage` applies one extracted shipment. The identity rules are under [Invariants](#invariants).
 
 | Email has… | Matching package found | Result |
 |---|---|---|
@@ -118,3 +118,75 @@ When `DASHBOARD_PASSWORD` is set, every route except `/api/health` and `/login` 
 | `POST /api/sync` | run the sync now |
 | `POST /api/sync-17track` | push packages and remarks to 17TRACK (`importDbPackagesTo17Track`) |
 | `GET /auth/google`, `GET /oauth2callback` | web Gmail login (one-time `state`) |
+
+## Invariants
+
+1. **No runtime dependencies.** Only the Node standard library (`node:sqlite`, `node:crypto`, `node:http`, `fetch`).
+2. **17TRACK owns live status.**
+   - Emails create packages, attach tracking numbers and update notes. They never set `delivered` and never move a status backwards. The one status change they can make is promoting a Misc order (`ordered`) to `shipped` when a tracking number arrives.
+   - A delivered package is never moved back by carrier sync; only the user can revert it.
+3. **Identity** (`reconcilePackage` / `findMatch` in `db.ts`). An email shipment matches, in this order:
+   1. its tracking number, case-insensitive, including earlier codes in `alt_tracking_numbers`;
+   2. the same order ID (`sameOrderId`: equal, or a prefix match for IDs of 15+ characters) from a compatible merchant;
+   3. the same Gmail thread, a compatible merchant, and no conflicting order ID.
+
+   Also:
+   - An "order ID" that equals a tracking code we already track is treated as that tracking number (courier emails).
+   - Merchants are compatible unless they are two different known retailers, or a retailer versus a courier (`rules.ts`).
+   - A match on a linked code's row (below) stands for its package: the email updates the package's details, while its codes and the email record stay on the linked row.
+4. **One order from one merchant is one package.** Every tracking code seen for it lives on one row.
+   - **Main code:** a new code from an email becomes the main code. When existing rows merge, the main code is the one with the latest carrier event (then the latest update), unless an email names one as current. Earlier codes go in `alt_tracking_numbers`.
+   - **Status of a merged row:** comes from the main code's row, plus manual statuses on rows without codes.
+   - **Alternate codes** never change status. An email's alternate code merges in a row that already holds it, unless that row belongs to a different order.
+   - **No carrier-specific patterns** decide any of this.
+   - **Linked codes** (`parent_id`): when a handover can't be tied together from emails, the dashboard's "Same parcel as…" links the two rows (`linkSameParcel`).
+     - Both codes stay tracked. The chosen main code's row is the package: it holds the order, the merchant and the status.
+     - The linked row has no order ID, never changes the package's status and never moves to Misc. The dashboard shows it as a `↳` line under the package.
+     - If one of the two rows has no code, they simply merge.
+5. **Misc orders** (`is_misc = 1`): no usable tracking number, or one that 17TRACK rejected or has listed as invalid (`FTrackStateType` 0) for 3+ days. The dashboard's "→ Manual" also puts a perfectly trackable package here by hand.
+   - Their status is manual; emails only update the note.
+   - They're promoted to Active by "+ Track", a later email with a code, or their code becoming trackable — **unless `misc_pinned = 1`**, which is how a hand-made move survives the next sync. A hand-assigned code ("+ Track") clears the pin. Sync's own demotions never set it, so an invalid code that starts working still returns to Active on its own.
+   - A pinned order keeps its `[misc]` remark while still active, so a cold start restores it as Manual instead of as a shipment.
+6. **Hidden packages** (`is_hidden = 1`): kept out of all three tables by the dashboard's "Hide", reachable again from the collapsed "Hidden" section. They keep syncing and keep their tracking number; this is presentation only, and it is **local state that a Render redeploy wipes**.
+7. **17TRACK account housekeeping.** Sync archives:
+   - alternate codes, with remark `… [moved to <main code>]`;
+   - codes of delivered packages, and the linked codes of delivered packages;
+   - confirmed-invalid codes of Misc orders, with remark `… [misc]`.
+
+   Codes not in the DB are never touched.
+8. **Remarks are persistent state.** Format: `[Merchant] Item {order} [tag]`. They're the only per-code data that survives a Render redeploy: the DB is wiped on every deploy, and the cold start rebuilds packages from 17TRACK (merchant, item, order, `[moved to]`, `[misc]`, `[part of]` for linked codes) and then re-reads 30 days of email. Package emails (`package_emails`) come back only for that 30-day window. **Changing the format is a breaking change**; keep `parseRemark` able to read old remarks.
+9. **Validation lives in one place.** `rules.ts` holds placeholder-word lists, `isValidTrackingNumber`/`isValidOrderId`, `sameOrderId`, and the merchant/courier knowledge.
+10. **Security.**
+   - OAuth tokens are AES-256-GCM encrypted in SQLite (`TOKEN_ENCRYPTION_KEY`).
+   - `DASHBOARD_PASSWORD` turns on a login for everything except `/api/health` (the route for keep-warm pings) and `/login`. It must be set on any public deployment.
+   - Sessions are stateless (`session.ts`): a cookie with an expiry HMAC-signed by a key derived from the password, so they survive redeploys and a password change signs everyone out. A Basic auth header with the password is also accepted, for scripts.
+   - Non-GET requests whose `Origin` is another host are rejected (cookie auth makes CSRF possible).
+   - The OAuth login uses a one-time `state`.
+
+## Statuses
+
+`ordered` → `shipped` → `out_for_delivery` → `delivered`, plus `exception`. `STATUS_RANKS` (`types.ts`) is derived and never stored. `exception` ranks with `shipped`, so it never outranks `delivered`.
+
+## Source layout
+
+```
+src/
+  pipeline.ts   syncPipeline, extractEmails, consolidateShipments, ingestEmails (retry/skip of unanswered emails)
+  gmail.ts      Gmail search/fetch, MIME + HTML cleaning, link ID extraction
+  extractor.ts  Gemini batch extraction (prompt, schema, pacing, retries, per-batch failure)
+  rules.ts      tracking/order validation, sameOrderId, merchant/courier compatibility
+  db.ts         schema, reconcilePackage/findMatch/mergeRows, linked codes, package emails, carrier updates, cold-start order merge
+  carrier.ts    17TRACK buyer-account client: login, list (paginated), add, remark, archive, rehydrate
+  server.ts     HTTP routes, login gate, OAuth web login
+  session.ts    signed session cookies for DASHBOARD_PASSWORD
+  views.ts      dashboard + login HTML, 17TRACK and Gmail links
+  oauth.ts      Google OAuth: Connect Gmail login, access-token refresh
+  crypto.ts     AES-256-GCM helpers
+  time.ts       DISPLAY_TZ, zone-less carrier timestamps, dashboard formatting (never the host zone)
+  types.ts      shared types, STATUS_RANKS
+public/         app.js (dashboard client script), style.css, sw.js (service worker), manifest, icons
+                served only through the STATIC_FILES allowlist in server.ts
+scripts/        fetch-emails.ts (`npm run extract:month`)
+tests/          one file per module, plus pipeline.test.ts
+docs/           ARCHITECTURE.md (data model), 17TRACK_INTEGRATION.md, DEVELOPMENT_AND_OPERATIONS.md
+```

@@ -15,6 +15,8 @@ npm start              # http://localhost:3000
 npm test
 ```
 
+Run with Docker: `docker compose up -d`, with `GMAIL_REFRESH_TOKEN` in `.env` (get it with `npm run print-token`).
+
 More detail is in [docs/](docs).
 
 ## License
